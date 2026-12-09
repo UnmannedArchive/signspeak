@@ -42,20 +42,37 @@ R_SHOULDER = 12
 
 # --- Sequence / model ------------------------------------------------------
 SEQ_LEN = 32            # frames per clip fed to the model
+# Live inference samples the last WINDOW_S seconds down to SEQ_LEN frames, so the
+# model sees signs at the same tempo as training (a whole WLASL sign -> SEQ_LEN
+# frames; median clip ~2.6 s in our subset) no matter what the camera fps is.
+# Replaying the held-out clips frame by frame: 2.5 s window -> 50% vs 30% for the
+# old "last 32 frames" buffer (`python -m scripts.verify_model --live`).
+WINDOW_S = 2.5
 LSTM_HIDDEN = 128
 LSTM_LAYERS = 2
 LSTM_DROPOUT = 0.3
 
 # --- Live inference --------------------------------------------------------
-CONF_THRESHOLD = 0.6    # minimum softmax prob to show a prediction
-DEBOUNCE_FRAMES = 6     # consecutive consistent predictions before committing
+CONF_THRESHOLD = 0.4    # minimum softmax prob to commit a sign
+# A sign is committed once, when it ends: hands moved faster than MOTION_START,
+# then stayed under MOTION_STILL (or out of frame) for STILL_S. Speeds are in
+# shoulder-widths per second; WLASL signing runs ~0.2-6.5, resting hands ~0.1.
+# Tuned with `python -m scripts.verify_model --live`: first committed word is
+# right 41% of the time vs 21% for the old commit-on-every-frame loop.
+MOTION_START = 0.8
+MOTION_STILL = 0.3
+STILL_S = 0.7
+MIN_SIGN_S = 0.4        # shorter bursts of motion are fidgets, not signs
 MIN_SAMPLES_PER_GLOSS = 5  # drop glosses with fewer available videos than this
 
 # --- Phase 2: gloss -> English (Claude) ------------------------------------
-# Default to Opus 4.8. For lower latency on this short task you can switch to
-# "claude-haiku-4-5". The translator falls back to a plain word-join when no
-# ANTHROPIC_API_KEY is set, so the demo still runs offline.
-LLM_MODEL = "claude-opus-4-8"
+# Claude Fable 5.2 with low effort keeps the short gloss -> sentence call snappy.
+# Requests opt in to server-side refusal fallbacks (asl/llm.py). Everything falls
+# back to a plain word-join when no ANTHROPIC_API_KEY is set, so the demo still
+# runs offline. The iOS app (ios/) uses the same model and settings.
+LLM_MODEL = "claude-fable-5-2"
+LLM_EFFORT = "low"
+LLM_FALLBACK_BETA = "server-side-fallback-2026-07-01"
 FINALIZE_PAUSE_S = 2.5  # seconds of no new sign before a sentence is finalized
 
 # --- Vocabulary ------------------------------------------------------------

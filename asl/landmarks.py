@@ -121,6 +121,12 @@ def arrays_from_result(result) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool
     return pose, lh, rh, pose_present, lh_present, rh_present
 
 
+def hands_present(result) -> bool:
+    """True if MediaPipe found at least one hand in this frame."""
+    return bool(getattr(result, "left_hand_landmarks", None)
+                or getattr(result, "right_hand_landmarks", None))
+
+
 # --- MediaPipe wrapper -----------------------------------------------------
 class HolisticExtractor:
     """Runs MediaPipe HolisticLandmarker and returns normalized feature vectors.

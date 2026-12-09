@@ -29,7 +29,7 @@ def resample_sequence(seq: np.ndarray, length: int = C.SEQ_LEN) -> np.ndarray:
         raise ValueError(f"expected (n, F) sequence, got shape {seq.shape}")
     n = seq.shape[0]
     if n == 0:
-        return np.zeros((length, seq.shape[1] if seq.ndim == 2 else C.FEATURE_DIM), np.float32)
+        return np.zeros((length, seq.shape[1]), np.float32)
     if n == length:
         return seq
     idx = np.linspace(0, n - 1, length).round().astype(int)

@@ -17,36 +17,52 @@ from collections import deque
 import numpy as np
 
 from . import config as C
-from .landmarks import HolisticExtractor, draw_overlay
+from .landmarks import HolisticExtractor, draw_overlay, hands_present
 from .translator import Translator
 
 
-class Debouncer:
-    """Commits a word only after it has been the top guess for N consistent,
-    confident frames -- this kills the per-frame flicker."""
+class SignSegmenter:
+    """Finds where each sign ends, from hand speed.
 
-    def __init__(self, n: int = C.DEBOUNCE_FRAMES, conf: float = C.CONF_THRESHOLD):
-        self.n = n
-        self.conf = conf
-        self.recent: deque[int] = deque(maxlen=n)
-        self.committed: str | None = None
+    Predicting on every frame commits words mid-sign (the model is often
+    confident on half a sign), so instead we wait for the hands to move, then
+    settle or drop, and classify that one moment -- the same "whole sign" view
+    the training clips give. Pure logic, unit-tested without a model.
+    """
 
-    def update(self, label_idx: int, confidence: float, labels: list[str]) -> str | None:
-        if confidence < self.conf:
-            self.recent.clear()
-            return self.committed
-        self.recent.append(label_idx)
-        if len(self.recent) == self.n and len(set(self.recent)) == 1:
-            self.committed = labels[label_idx]
-        return self.committed
+    def __init__(self):
+        self.signing_since: float | None = None
+        self._still_since: float | None = None
+
+    def update(self, speed: float | None, now: float) -> bool:
+        """Feed this frame's hand speed (None = no hand). True = a sign just ended."""
+        if speed is not None and speed > C.MOTION_START:
+            if self.signing_since is None:
+                self.signing_since = now
+            self._still_since = None
+            return False
+        if self.signing_since is None:
+            return False
+        settled = speed is None or speed < C.MOTION_STILL
+        if not settled:
+            self._still_since = None
+            return False
+        if self._still_since is None:
+            self._still_since = now
+        # A missing hand counts as "settled" but doesn't end the sign by itself:
+        # MediaPipe drops fast-moving hands for a few frames mid-sign.
+        if now - self._still_since >= C.STILL_S:
+            ended = self._still_since - self.signing_since >= C.MIN_SIGN_S
+            self.signing_since = self._still_since = None
+            return ended
+        return False
 
 
 class SentenceBuilder:
     """Accumulates committed glosses into a phrase and decides when it's done.
 
-    Pure logic (no camera/model), so it's unit-tested directly. A new gloss is
-    appended only when the committed word *changes*, and the phrase is ready to
-    finalize once no new gloss has arrived for `pause_s` seconds.
+    Pure logic (no camera/model), so it's unit-tested directly. The phrase is
+    ready to finalize once no new gloss has arrived for `pause_s` seconds.
     """
 
     def __init__(self, pause_s: float = C.FINALIZE_PAUSE_S):
@@ -54,14 +70,11 @@ class SentenceBuilder:
         self.glosses: list[str] = []
         self.last_commit: float | None = None
         self.finalized = False
-        self._last_word: str | None = None
 
-    def note_commit(self, word: str | None, now: float) -> None:
-        if word and word != self._last_word:
-            self.glosses.append(word)
-            self._last_word = word
-            self.last_commit = now
-            self.finalized = False
+    def add(self, word: str, now: float) -> None:
+        self.glosses.append(word)
+        self.last_commit = now
+        self.finalized = False
 
     def should_finalize(self, now: float) -> bool:
         return (
@@ -75,13 +88,103 @@ class SentenceBuilder:
         self.glosses = []
         self.last_commit = None
         self.finalized = False
-        self._last_word = None
 
 
-def _softmax_topk(model, buffer, device, k=3):
+class SignWindow:
+    """The last `seconds` of landmark frames, resampled in time to `length`.
+
+    Training squeezes each whole WLASL sign into SEQ_LEN frames. A plain "last
+    32 frames" buffer at 30 fps only spans ~1 s, so live signs reached the model
+    at 2-3x their training tempo. Sampling by timestamp keeps the tempo matched
+    whatever the camera (or browser) frame rate is.
+    """
+
+    def __init__(self, seconds: float = C.WINDOW_S, length: int = C.SEQ_LEN):
+        self.seconds = seconds
+        self.length = length
+        self._t: deque[float] = deque()
+        self._v: deque[np.ndarray] = deque()
+
+    def push(self, t: float, vec: np.ndarray) -> None:
+        self._t.append(t)
+        self._v.append(vec)
+        while t - self._t[0] > self.seconds:
+            self._t.popleft()
+            self._v.popleft()
+
+    def fill(self) -> float:
+        """Fraction of the window covered by buffered frames (0..1)."""
+        if len(self._t) < 2:
+            return 0.0
+        return min(1.0, (self._t[-1] - self._t[0]) / self.seconds)
+
+    def ready(self) -> bool:
+        return len(self._t) >= self.length // 4
+
+    def sample(self) -> np.ndarray:
+        """(length, FEATURE_DIM) frames evenly spaced in time across the window."""
+        ts = np.asarray(self._t)
+        targets = np.linspace(ts[0], ts[-1], self.length)
+        idx = np.interp(targets, ts, np.arange(len(ts))).round().astype(int)
+        return np.stack([self._v[i] for i in idx])
+
+    def clear(self) -> None:
+        self._t.clear()
+        self._v.clear()
+
+
+class Recognizer:
+    """Per-frame live logic shared by the desktop and web apps. Feed it every
+    frame via `step`: it shows live guesses while you sign and commits one word
+    when each sign ends."""
+
+    def __init__(self, model, labels: list[str], device: str = "cpu"):
+        self.model = model
+        self.labels = labels
+        self.device = device
+        self.window = SignWindow()
+        self.segmenter = SignSegmenter()
+        self.builder = SentenceBuilder()
+        self.word: str | None = None      # last committed sign, for display
+        self._prev: tuple[float, np.ndarray] | None = None
+
+    def _hand_speed(self, vec, hand_present: bool, now: float) -> float | None:
+        """Fastest hand's mean landmark speed, in shoulder-widths per second."""
+        prev, self._prev = self._prev, ((now, vec) if hand_present else None)
+        if not hand_present or prev is None or now <= prev[0]:
+            return None if not hand_present else 0.0
+        speeds = [0.0]
+        for sl in (C.LH_SLICE, C.RH_SLICE):
+            a, b = prev[1][sl].reshape(-1, 3)[:, :2], vec[sl].reshape(-1, 3)[:, :2]
+            if a.any() and b.any():  # zero-filled = hand missing in one frame
+                speeds.append(float(np.linalg.norm(b - a, axis=1).mean()))
+        return max(speeds) / (now - prev[0])
+
+    def step(self, vec, pose_present: bool, hand_present: bool, now: float):
+        """Returns the live top-3 [(label_idx, prob)], or [] when not signing."""
+        if pose_present:
+            self.window.push(now, vec)
+        speed = self._hand_speed(vec, hand_present and pose_present, now)
+        ended = self.segmenter.update(speed, now)
+        if not self.window.ready() or not (ended or self.segmenter.signing_since):
+            return []
+        topk = _softmax_topk(self.model, self.window.sample(), self.device, k=3)
+        if ended:
+            idx, conf = topk[0]
+            if conf >= C.CONF_THRESHOLD:
+                self.word = self.labels[idx]
+                self.builder.add(self.word, now)
+        return topk
+
+    def clear(self) -> None:
+        self.builder.clear()
+        self.word = None
+
+
+def _softmax_topk(model, seq, device, k=3):
     import torch
 
-    x = torch.tensor(np.stack(buffer)[None], dtype=torch.float32, device=device)
+    x = torch.tensor(np.asarray(seq)[None], dtype=torch.float32, device=device)
     with torch.no_grad():
         probs = torch.softmax(model(x), dim=1)[0]
     conf, idx = probs.topk(min(k, probs.shape[0]))
@@ -113,9 +216,8 @@ def main():
         raise SystemExit("Could not open webcam (index 0).")
 
     extractor = HolisticExtractor(running_mode="VIDEO")
-    buffer: deque[np.ndarray] = deque(maxlen=C.SEQ_LEN)
-    debouncer = Debouncer()
-    builder = SentenceBuilder()
+    rec = Recognizer(model, labels, device)
+    builder = rec.builder
 
     # Shared state between the loop and the translation worker thread.
     state_lock = threading.Lock()
@@ -141,20 +243,12 @@ def main():
             ok, frame = cap.read()
             if not ok:
                 break
-            frame = cv2.flip(frame, 1)  # mirror, so it feels natural
             now = time.time()
             ts_ms = int((now - start) * 1000)
 
+            # Extract on the raw (unmirrored) frame -- that's how WLASL was filmed.
             vec, result, pose_present = extractor(frame, timestamp_ms=ts_ms)
-            if pose_present:
-                buffer.append(vec)
-
-            topk = []
-            if len(buffer) == C.SEQ_LEN and pose_present:
-                topk = _softmax_topk(model, buffer, device, k=3)
-                idx, conf = topk[0]
-                committed = debouncer.update(idx, conf, labels)
-                builder.note_commit(committed, now)
+            topk = rec.step(vec, pose_present, hands_present(result), now)
 
             # Auto-finalize after a pause.
             if builder.should_finalize(now):
@@ -167,20 +261,21 @@ def main():
                 cur_sentence, cur_translating = sentence_text, translating
 
             draw_overlay(frame, result)
-            _draw_hud(cv2, frame, debouncer.committed, topk, labels,
-                      len(buffer), fps, builder.glosses, cur_sentence, cur_translating)
+            frame = cv2.flip(frame, 1)  # mirror for display only, so it feels natural
+            _draw_hud(cv2, frame, rec.word, topk, labels,
+                      rec.window.fill(), fps, builder.glosses, cur_sentence, cur_translating)
 
             dt = now - prev_t
             prev_t = now
             if dt > 0:
                 fps = 0.9 * fps + 0.1 * (1.0 / dt)
 
-            cv2.imshow("ASL sign recognizer  (space=translate  c=clear  q=quit)", frame)
+            cv2.imshow("SignSpeak  (space=translate  c=clear  q=quit)", frame)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             elif key == ord("c"):
-                builder.clear()
+                rec.clear()
                 with state_lock:
                     sentence_text = ""
                     translating = False
@@ -195,7 +290,7 @@ def main():
         extractor.close()
 
 
-def _draw_hud(cv2, frame, committed, topk, labels, buf_len, fps,
+def _draw_hud(cv2, frame, committed, topk, labels, fill, fps,
               glosses, sentence, translating):
     h, w = frame.shape[:2]
 
@@ -230,11 +325,11 @@ def _draw_hud(cv2, frame, committed, topk, labels, buf_len, fps,
                         (20, y0 + rank * 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                         (shade, shade, shade), 1, cv2.LINE_AA)
     else:
-        cv2.putText(frame, "...", (20, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                    (160, 160, 160), 1, cv2.LINE_AA)
+        cv2.putText(frame, "raise your hands to sign", (20, y0), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.5, (160, 160, 160), 1, cv2.LINE_AA)
 
-    # buffer fill + fps
-    bar_w = int((buf_len / C.SEQ_LEN) * 180)
+    # window fill + fps
+    bar_w = int(fill * 180)
     cv2.rectangle(frame, (w - 200, 18), (w - 20, 30), (80, 80, 80), 1)
     cv2.rectangle(frame, (w - 200, 18), (w - 200 + bar_w, 30), (80, 220, 80), -1)
     cv2.putText(frame, f"{fps:4.0f} fps", (w - 110, 52),

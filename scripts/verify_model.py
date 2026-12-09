@@ -6,10 +6,15 @@ feeds the *same* landmark vectors into the *same* model, so good held-out
 accuracy here is direct evidence the live recognizer works.
 
 Run from the repo root:  python -m scripts.verify_model
+With --live, it also replays each held-out video frame by frame through the
+live-inference window (what the webcam path actually sees) -- slow, needs the
+videos in data/wlasl/videos.
 """
 from __future__ import annotations
 
 import json
+import sys
+from collections import deque
 
 import numpy as np
 import torch
@@ -63,6 +68,66 @@ def main():
         shown += 1
         if shown >= 16:
             break
+
+    if "--live" in sys.argv:
+        live_replay(model, labels)
+
+
+def live_replay(model, labels):
+    """Stream each WLASL test clip like a webcam (with 1.5 s of rest either side)
+    and score the live pipeline three ways:
+      * naive:  last SEQ_LEN frames at the sign's end (the original live loop's view)
+      * window: the time-based SignWindow at the sign's end
+      * live:   the full Recognizer -- is the first word it commits correct?
+    """
+    import cv2
+
+    from asl.dataset import _select_instances, _video_path
+    from asl.infer_live import Recognizer, SignWindow, _softmax_topk
+    from asl.landmarks import HolisticExtractor, hands_present
+
+    hits = {"naive": 0, "window": 0, "live": 0}
+    n = 0
+    for gloss, insts in _select_instances().items():
+        for inst in (i for i in insts if i.get("split") == "test"):
+            cap = cv2.VideoCapture(str(_video_path(inst["video_id"])))
+            fps = cap.get(cv2.CAP_PROP_FPS) or 25
+            start, end = int(inst.get("frame_start", 1)), int(inst.get("frame_end", -1))
+            frames = []
+            with HolisticExtractor(running_mode="IMAGE") as ex:
+                i = 0
+                while True:
+                    ok, frame = cap.read()
+                    i += 1
+                    if not ok or (end != -1 and i > end):
+                        break
+                    if i >= start:
+                        vec, result, pose_present = ex(frame)
+                        frames.append((vec, pose_present, hands_present(result)))
+            cap.release()
+            posed = [f[0] for f in frames if f[1]]
+            if len(posed) < C.SEQ_LEN:
+                continue
+            n += 1
+            y = labels.index(gloss)
+
+            window = SignWindow()
+            for k, (vec, pose_present, _) in enumerate(frames):
+                if pose_present:
+                    window.push(k / fps, vec)
+            hits["window"] += _softmax_topk(model, window.sample(), "cpu", 1)[0][0] == y
+            hits["naive"] += _softmax_topk(model, posed[-C.SEQ_LEN:], "cpu", 1)[0][0] == y
+
+            rest = int(1.5 * fps)
+            rec = Recognizer(model, labels)
+            for k, f in enumerate([frames[0]] * rest + frames + [frames[-1]] * rest):
+                rec.step(*f, k / fps)
+            hits["live"] += rec.builder.glosses[:1] == [gloss]
+
+    print(f"\nLive replay over {n} test clips (random {1 / len(labels):.1%}):")
+    print(f"  last {C.SEQ_LEN} frames at sign end (naive): {hits['naive'] / n:.1%}")
+    print(f"  {C.WINDOW_S}s time window at sign end:      {hits['window'] / n:.1%}")
+    print(f"  live Recognizer, first committed word: {hits['live'] / n:.1%}")
 
 
 if __name__ == "__main__":

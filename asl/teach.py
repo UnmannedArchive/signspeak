@@ -10,12 +10,12 @@ watch the actual sign.
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import urllib.parse
 
 from . import config as C
+from . import llm
 
 _DIRECT = {
     "signstock.blob.core.windows.net",
@@ -37,7 +37,7 @@ def _load_index() -> dict:
     global _index
     if _index is None:
         if C.WLASL_JSON.exists():
-            data = json.load(open(C.WLASL_JSON))
+            data = json.loads(C.WLASL_JSON.read_text())
             _index = {e["gloss"]: e["instances"] for e in data}
         else:
             _index = {}
@@ -84,36 +84,33 @@ def heuristic_glosses(sentence: str) -> list[tuple[str, str]]:
 
 
 def _claude_glosses(sentence: str):
-    if not os.environ.get("ANTHROPIC_API_KEY"):
+    if not sentence:
+        return None
+    prompt = (
+        "Translate this English sentence into American Sign Language. "
+        "Output ASL glosses (uppercase single English words naming each sign) "
+        "in ASL grammatical order, and a one-sentence how-to for each sign "
+        "covering handshape, location, and movement. Prefer common single-word "
+        "glosses. Return ONLY JSON of the form "
+        '{"steps":[{"gloss":"WORD","how_to":"..."}]}.\n\nSentence: ' + sentence
+    )
+    text = llm.ask(prompt, max_tokens=4096)
+    if not text:
         return None
     try:
-        import anthropic
-
-        client = anthropic.Anthropic()
-        prompt = (
-            "Translate this English sentence into American Sign Language. "
-            "Output ASL glosses (uppercase single English words naming each sign) "
-            "in ASL grammatical order, and a one-sentence how-to for each sign "
-            "covering handshape, location, and movement. Prefer common single-word "
-            "glosses. Return ONLY JSON of the form "
-            '{"steps":[{"gloss":"WORD","how_to":"..."}]}.\n\nSentence: ' + sentence
-        )
-        resp = client.messages.create(
-            model=C.LLM_MODEL, max_tokens=700,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        text = next((b.text for b in resp.content if b.type == "text"), "")
-        text = text[text.find("{"): text.rfind("}") + 1]
-        steps = json.loads(text)["steps"]
-        return [(s["gloss"].strip(), s.get("how_to", "").strip()) for s in steps if s.get("gloss")]
-    except Exception:
+        steps = json.loads(text[text.find("{"): text.rfind("}") + 1])["steps"]
+        pairs = [(str(s["gloss"]).strip(), str(s.get("how_to", "")).strip())
+                 for s in steps if s.get("gloss")]
+    except (ValueError, KeyError, TypeError):
         return None
+    return pairs or None
 
 
 def plan(sentence: str) -> dict:
     """Full plan: ASL gloss order + a reference clip (or fingerspell flag) per sign."""
     sentence = (sentence or "").strip()
-    pairs = _claude_glosses(sentence) or heuristic_glosses(sentence)
+    claude_pairs = _claude_glosses(sentence)
+    pairs = claude_pairs or heuristic_glosses(sentence)
     steps = []
     for gloss, how_to in pairs:
         video_id = ensure_clip(gloss)
@@ -127,5 +124,5 @@ def plan(sentence: str) -> dict:
         "sentence": sentence,
         "gloss": [s["gloss"] for s in steps],
         "steps": steps,
-        "source": "claude" if os.environ.get("ANTHROPIC_API_KEY") else "offline",
+        "source": "claude" if claude_pairs else "offline",
     }

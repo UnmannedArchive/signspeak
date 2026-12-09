@@ -34,6 +34,8 @@ def train_model(
     seed: int = 0,
     verbose: bool = False,
     augment: bool = False,
+    augment_fn=augment_sequence,
+    model_kwargs: dict | None = None,
 ) -> dict:
     """Train SignLSTM on (N, T, F) inputs. Returns the best model + metrics.
 
@@ -63,7 +65,8 @@ def train_model(
     Xv = torch.tensor(X_val, device=device)
     yv = torch.tensor(y_val, device=device)
 
-    model = SignLSTM(num_classes=num_classes).to(device)
+    model = SignLSTM(num_classes=num_classes, input_dim=X.shape[-1],
+                     **(model_kwargs or {})).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=1e-4)
     loss_fn = nn.CrossEntropyLoss()
 
@@ -78,7 +81,7 @@ def train_model(
             bidx = perm[i : i + batch_size]
             xb = X[bidx]
             if augment:
-                xb = np.stack([augment_sequence(s, rng) for s in xb])
+                xb = np.stack([augment_fn(s, rng) for s in xb])
             xb_t = torch.tensor(xb, dtype=torch.float32, device=device)
             yb_t = torch.tensor(y[bidx], dtype=torch.int64, device=device)
             opt.zero_grad()

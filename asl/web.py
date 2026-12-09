@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import numpy as np
@@ -77,8 +77,8 @@ class Engine:
     def _run(self):
         import cv2
 
-        from .infer_live import Debouncer, SentenceBuilder, _softmax_topk
-        from .landmarks import HolisticExtractor, draw_overlay
+        from .infer_live import Recognizer
+        from .landmarks import HolisticExtractor, draw_overlay, hands_present
         from .model import load_model
         from .translator import Translator
 
@@ -89,9 +89,8 @@ class Engine:
         model, labels = load_model(device="cpu")
         translator = Translator()
         extractor = HolisticExtractor(running_mode="VIDEO")
-        buffer: deque[np.ndarray] = deque(maxlen=C.SEQ_LEN)
-        debouncer = Debouncer()
-        builder = SentenceBuilder()
+        rec = Recognizer(model, labels)
+        builder = rec.builder
 
         def translate_async(glosses):
             with self.lock:
@@ -112,7 +111,7 @@ class Engine:
                 if not self.want_camera:
                     if cap is not None:
                         cap.release(); cap = None
-                        buffer.clear()
+                        rec.window.clear()
                     with self.lock:
                         self.state["camera"] = False
                         self.state["fps"] = 0.0
@@ -132,18 +131,10 @@ class Engine:
                 if not ok:
                     cap.release(); cap = None
                     continue
-                frame = cv2.flip(frame, 1)
                 now = time.time()
+                # Extract on the raw frame (matches WLASL); mirror only for display.
                 vec, result, pose_present = extractor(frame, timestamp_ms=int((now - start) * 1000))
-                if pose_present:
-                    buffer.append(vec)
-
-                topk = []
-                if len(buffer) == C.SEQ_LEN and pose_present:
-                    topk = _softmax_topk(model, buffer, "cpu", k=3)
-                    idx, conf = topk[0]
-                    debouncer.update(idx, conf, labels)
-                    builder.note_commit(debouncer.committed, now)
+                topk = rec.step(vec, pose_present, hands_present(result), now)
 
                 if builder.should_finalize(now):
                     builder.finalized = True
@@ -151,6 +142,7 @@ class Engine:
                                      args=(list(builder.glosses),), daemon=True).start()
 
                 draw_overlay(frame, result)
+                frame = cv2.flip(frame, 1)
                 jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
 
                 dt = now - prev
@@ -161,7 +153,7 @@ class Engine:
                 with self.lock:
                     self.latest_jpeg = jpeg
                     self.state = {
-                        "word": debouncer.committed,
+                        "word": rec.word,
                         "topk": [[labels[i], c] for i, c in topk],
                         "phrase": list(builder.glosses),
                         "sentence": self._sentence,
@@ -176,12 +168,15 @@ class Engine:
 
 
 engine = Engine()
-app = FastAPI(title="ASL sign recognizer")
 
 
-@app.on_event("startup")
-def _startup():
+@asynccontextmanager
+async def _lifespan(_app):
     engine.start()
+    yield
+
+
+app = FastAPI(title="SignSpeak", lifespan=_lifespan)
 
 
 @app.get("/", response_class=HTMLResponse)

@@ -1,6 +1,6 @@
 """Phase 2: turn a sequence of recognized ASL glosses into fluent English.
 
-Uses Claude (Anthropic SDK) when ANTHROPIC_API_KEY is set; otherwise falls back
+Uses Claude (Fable 5.2, via asl/llm.py) when ANTHROPIC_API_KEY is set; otherwise falls back
 to a plain join of the glosses so the live demo still runs fully offline.
 
 The recognizer emits ASL *glosses* (uppercase word labels) in signing order. ASL
@@ -10,9 +10,7 @@ topic, and marks tense separately — so "ME WANT COFFEE" should come out as
 """
 from __future__ import annotations
 
-import os
-
-from . import config as C
+from . import llm
 
 SYSTEM_PROMPT = (
     "You translate sequences of American Sign Language (ASL) glosses into natural "
@@ -27,40 +25,17 @@ SYSTEM_PROMPT = (
 class Translator:
     """Glosses -> one English sentence. Safe to construct with no API key."""
 
-    def __init__(self, model: str = C.LLM_MODEL):
-        self.model = model
-        self._client = None
-        self.available = False
-        if os.environ.get("ANTHROPIC_API_KEY"):
-            try:
-                import anthropic
-
-                self._client = anthropic.Anthropic()
-                self.available = True
-            except Exception:
-                # Missing package or bad credentials — degrade to the fallback.
-                self._client = None
-                self.available = False
+    def __init__(self):
+        self.available = llm.available()
 
     def to_sentence(self, glosses: list[str]) -> str:
         if not glosses:
             return ""
-        if not self.available:
-            return self._fallback(glosses)
-        try:
-            resp = self._client.messages.create(
-                model=self.model,
-                max_tokens=128,
-                system=SYSTEM_PROMPT,
-                messages=[
-                    {"role": "user", "content": " ".join(g.upper() for g in glosses)}
-                ],
-            )
-            text = next((b.text for b in resp.content if b.type == "text"), "").strip()
-            return text or self._fallback(glosses)
-        except Exception:
-            # Network/rate-limit/etc. — never let the demo crash over a sentence.
-            return self._fallback(glosses)
+        reply = llm.ask(" ".join(g.upper() for g in glosses), system=SYSTEM_PROMPT,
+                        max_tokens=2048) if self.available else None
+        # Keep only the first line: the answer is one sentence.
+        line = (reply or "").strip().splitlines()[0].strip().strip('"') if reply else ""
+        return line or self._fallback(glosses)
 
     @staticmethod
     def _fallback(glosses: list[str]) -> str:

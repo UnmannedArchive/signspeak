@@ -1,16 +1,18 @@
 # SignSpeak
 
-**Real-time, word-level American Sign Language recognition.** A local tool that
-watches you sign through your webcam and prints the recognized word on screen. It
-recognizes a fixed set of ~30–40 whole American Sign Language signs.
+**Real-time, word-level American Sign Language recognition.** It watches you sign
+through your webcam and writes down the words it recognizes, out of a fixed set of
+18 whole ASL signs.
 
-This is a **portfolio v1**, scoped on purpose. Full ASL translation (fluent,
-connected signing, with grammar carried by facial expression and spatial
-referencing) is an open research problem; this project does the part that
-genuinely works well — *isolated word-level recognition* — and does it cleanly.
+**Try it in your browser:** https://asl-web-one.vercel.app (nothing leaves your device)
+
+This is scoped on purpose. Full ASL translation (fluent, connected signing, with
+grammar carried by facial expression and space) is an open research problem.
+This project does the part that works today, *isolated word-level recognition*,
+and does it cleanly.
 
 See [`docs/specs/2026-06-14-asl-translator-design.md`](docs/specs/2026-06-14-asl-translator-design.md)
-for the full design and the honest list of trade-offs.
+for the original design and its trade-offs.
 
 ## How it works
 
@@ -19,33 +21,44 @@ webcam / WLASL video ─► MediaPipe Holistic ─► normalized skeleton ─►
                          (same code both sides)
 ```
 
-The trick that makes a model trained on the WLASL dataset recognize *you*: we
-never feed pixels to the model. Every frame — recorded or live — is reduced to a
-normalized skeleton of hand + upper-body points, which strips away signer
-appearance, background, and resolution. That shared feature extractor lives in
-[`asl/landmarks.py`](asl/landmarks.py).
+The model never sees pixels. Every frame, recorded or live, is reduced to a
+skeleton of hand and upper-body points, centered on the shoulders and scaled by
+shoulder width. That strips out signer appearance, background, and resolution,
+which is what lets a model trained on the WLASL dataset recognize *you*. The
+shared feature extractor is [`asl/landmarks.py`](asl/landmarks.py).
 
-## Current results (MVP)
+Live recognition has two more pieces (in [`asl/infer_live.py`](asl/infer_live.py)):
 
-Trained on **225 real WLASL clips across 18 signs** (pulled live by
-`scripts/download_wlasl.py`), landmarks extracted with MediaPipe, classified by a
-**bidirectional LSTM with temporal mean-pooling** and **landmark-space data
-augmentation** (mirror, scale, rotate, translate, time-warp, jitter):
+- **A time-based window.** Training squeezes each whole sign (about 2.6 s on
+  average) into 32 frames. The model sees the last 2.5 s of webcam frames
+  resampled to 32, so live signs arrive at the same speed as training no matter
+  the camera's frame rate.
+- **End-of-sign commits.** Instead of classifying every frame (which commits
+  words halfway through a sign), it tracks hand speed and commits one word when
+  your hands settle or drop after signing. Signing the same word twice counts
+  twice.
 
-- **Held-out test accuracy: 44.1%** across 18 classes — **~8× the 5.6% random
-  baseline.** Augmentation + the bidirectional model lifted this from 35.3%.
-- Per-sign strengths are visible in
-  [`docs/confusion_matrix.png`](docs/confusion_matrix.png) (`deaf`, `drink`,
-  `now`, `yes` are reliable; `finish`↔`computer` and `kiss`↔`deaf` are the main
-  confusions).
-- A pre-trained `models/sign_lstm.pt` ships in the repo, so `python -m
-  asl.infer_live` runs immediately.
+## Results
 
-It's a strong proof-of-concept, not a finished product — ~10 training clips per
-sign is still thin. The clearest remaining win is simply more data per gloss
-(add the Kaggle mirror, or a few self-recorded samples to close the
-WLASL→your-webcam gap); the confusion matrix shows which signs to prune or
-reinforce first.
+225 real WLASL clips across 18 signs, a bidirectional LSTM with temporal
+mean-pooling, and landmark-space augmentation (mirror, scale, rotate,
+translate, time-warp, jitter). Random guessing is 5.6%.
+
+| Held-out test set | Accuracy |
+|---|---|
+| Pre-cut clips, straight into the model | 44.1% |
+| Streamed frame by frame, old "last 32 frames" buffer | 30.0% |
+| Streamed frame by frame, 2.5 s time window | 50.0% |
+| Full live pipeline: first word it commits | 43.3% |
+
+The streamed rows replay each test video as if it were a webcam
+(`python -m scripts.verify_model --live`). The confusion matrix is in
+[`docs/confusion_matrix.png`](docs/confusion_matrix.png): `deaf`, `drink`, `now`
+and `yes` are reliable; `finish`↔`computer` and `kiss`↔`deaf` get mixed up.
+
+About 10 training clips per sign is still thin. The biggest remaining win is
+more data per sign, especially a few self-recorded webcam clips to close the
+gap between WLASL's studio video and a laptop camera.
 
 ## Setup
 
@@ -59,59 +72,11 @@ pip install -r requirements.txt
 bash scripts/get_holistic_model.sh        # downloads the MediaPipe model (~13 MB)
 ```
 
-## Run the tests (no dataset needed)
+A trained `models/sign_lstm.pt` is in the repo, so the live demos run right away.
 
-```bash
-pytest -q
-```
+## Run it
 
-These verify the landmark math (shape, translation/scale invariance, zero-fill)
-and that the training pipeline can learn separable signs from synthetic data.
-
-## Train on WLASL
-
-1. **Pick your vocabulary.** Edit `GLOSSES` in [`asl/config.py`](asl/config.py).
-   Words without enough downloaded videos are skipped automatically
-   (`MIN_SAMPLES_PER_GLOSS`).
-
-2. **Get the videos.** Two options:
-
-   - **No-auth downloader (recommended).** The WLASL metadata `WLASL_v0.3.json`
-     comes from the [WLASL GitHub repo](https://github.com/dxli94/WLASL); the
-     original per-clip URLs have rotted, but several dictionary sources and
-     YouTube still serve video. `scripts/download_wlasl.py` pulls a subset for
-     your `GLOSSES` from those live sources and validates each file:
-
-     ```bash
-     curl -sSL -o data/wlasl/WLASL_v0.3.json \
-       https://raw.githubusercontent.com/dxli94/WLASL/master/start_kit/WLASL_v0.3.json
-     python -m scripts.download_wlasl   # needs yt-dlp (in requirements.txt)
-     ```
-
-   - **Kaggle mirror.** `risangbaskoro/wlasl-processed` has the full video set;
-     arrange it as `data/wlasl/WLASL_v0.3.json` + `data/wlasl/videos/<id>.mp4`.
-
-3. **Build the landmark dataset** (runs MediaPipe over every clip — slow):
-
-   ```bash
-   python -m asl.dataset
-   ```
-
-4. **Train** (prints validation accuracy + a confusion matrix so you can prune
-   confusable signs):
-
-   ```bash
-   python -m asl.train
-   ```
-
-5. **Verify recognition without a webcam** — evaluates the trained model on
-   held-out real clips:
-
-   ```bash
-   python -m scripts.verify_model
-   ```
-
-## Run the live demo
+**Desktop window** (OpenCV):
 
 ```bash
 python -m asl.infer_live
@@ -119,44 +84,91 @@ python -m asl.infer_live
 
 Keys: **space** = translate the current phrase now · **c** = clear · **q / Esc** = quit.
 
-The window shows your skeleton, the committed word (debounced so it doesn't
-flicker), the live top guess + confidence, a buffer-fill bar, and — once a phrase
-is built — the English sentence.
+**Local web app** (FastAPI, http://localhost:8000), with a *Teach me* tab: type
+or say an English sentence, and it plays the real reference clip for each sign
+in ASL word order (fingerspelling when it has no clip):
 
-### Sentence translation (phase 2)
+```bash
+python -m asl.web
+```
 
-Committed signs accumulate into a phrase. After a short pause (or when you press
-space) the glosses go to **Claude** and come back as fluent English (e.g.
-`ME WANT COFFEE` → "I'd like a coffee"). It runs on a background thread, so the
-video never stalls.
+### Sentences from Claude
 
-Set a key to enable it:
+Committed signs build up a phrase. After a short pause (or space), the glosses
+go to Claude and come back as normal English, e.g. `ME WANT COFFEE` → "I'd like
+a coffee." Set a key to turn it on:
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-Without a key it falls back to a plain word-join, so the demo still runs offline.
-The model is `claude-opus-4-8` by default; switch `LLM_MODEL` in
-[`asl/config.py`](asl/config.py) to `claude-haiku-4-5` for lower latency.
+Without a key it just joins the words, so everything still runs offline. The
+model is set by `LLM_MODEL` in [`asl/config.py`](asl/config.py).
+
+## Tests
+
+```bash
+pytest -q
+```
+
+No dataset needed. They cover the landmark math, augmentation, the live window
+and end-of-sign logic, the sentence layer, and a training smoke test.
+
+## Train your own
+
+1. **Pick the vocabulary.** Edit `GLOSSES` in [`asl/config.py`](asl/config.py).
+   Words without enough videos are skipped (`MIN_SAMPLES_PER_GLOSS`).
+
+2. **Get the videos.** The WLASL metadata comes from the
+   [WLASL repo](https://github.com/dxli94/WLASL). Most of its original links are
+   dead, so `scripts/download_wlasl.py` pulls from the sources that still serve
+   video (four dictionary sites + YouTube) and checks every file opens:
+
+   ```bash
+   curl -sSL -o data/wlasl/WLASL_v0.3.json \
+     https://raw.githubusercontent.com/dxli94/WLASL/master/start_kit/WLASL_v0.3.json
+   python -m scripts.download_wlasl
+   ```
+
+   Or use the Kaggle mirror `risangbaskoro/wlasl-processed`, laid out as
+   `data/wlasl/WLASL_v0.3.json` + `data/wlasl/videos/<id>.mp4`.
+
+3. **Extract landmarks** (runs MediaPipe over every clip, slow): `python -m asl.dataset`
+
+4. **Train** (prints accuracy + a confusion matrix): `python -m asl.train`
+
+5. **Check it**, including the streamed webcam replay: `python -m scripts.verify_model --live`
+
+6. **Update the browser demo**: `python -m scripts.export_onnx` writes
+   `web/sign_lstm.onnx` + `web/labels.json`.
+
+## Browser demo
+
+[`web/`](web/) is a static page that runs the whole pipeline client-side:
+MediaPipe tasks-vision for the skeleton and ONNX Runtime Web for the LSTM, with
+the same window and end-of-sign logic ported to JavaScript. Serve it locally
+with `python -m http.server -d web`. It's deployed on Vercel from that folder.
 
 ## Project layout
 
-| File | Job |
+| Path | Job |
 |---|---|
-| `asl/config.py` | Constants, paths, vocabulary, thresholds |
-| `asl/landmarks.py` | Frame → normalized landmark vector (shared spine) |
+| `asl/config.py` | Constants, paths, vocabulary, live-inference tuning |
+| `asl/landmarks.py` | Frame → normalized landmark vector (shared by everything) |
 | `asl/dataset.py` | WLASL videos → landmark-sequence arrays |
+| `asl/augment.py` | Landmark-space training augmentation |
 | `asl/model.py` | The LSTM classifier (save/load) |
-| `asl/train.py` | Training loop + metrics |
-| `asl/infer_live.py` | The OpenCV real-time demo |
-| `tests/` | Landmark-math unit tests + a training smoke test |
+| `asl/train.py` | Training loop + metrics + confusion matrix |
+| `asl/infer_live.py` | Live recognizer (window, sign segmentation) + OpenCV demo |
+| `asl/translator.py` | Glosses → English sentence via Claude |
+| `asl/teach.py` | English sentence → ASL sign order + reference clips |
+| `asl/web.py`, `asl/static/` | Local web app |
+| `web/` | In-browser demo (deployed) |
+| `scripts/` | Data download, model download, verification, ONNX export |
+| `tests/` | Unit tests + training smoke test |
 
-## Phase 2 (not built yet)
+## What's next
 
-- A language-model layer to render recognized glosses as fluent English
-  (e.g. `WANT COFFEE` → "I'd like a coffee").
-- Fingerspelling fallback for out-of-vocabulary words.
-- Larger vocabulary; a few self-recorded samples per word to close the
-  WLASL→webcam domain gap.
-- A web UI and deployment.
+- Self-recorded webcam samples per sign (the WLASL → laptop camera gap).
+- A bigger vocabulary once there's more data per sign.
+- Fingerspelling recognition for words outside the vocabulary.
