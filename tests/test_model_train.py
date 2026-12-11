@@ -42,3 +42,53 @@ def test_resample_sequence_shapes():
     assert resample_sequence(short, 32).shape == (32, F)
     assert resample_sequence(long, 32).shape == (32, F)
     assert resample_sequence(empty, 32).shape == (32, F)
+
+
+def test_hand_features_use_same_coordinates_for_either_signing_hand():
+    import torch
+    from asl.augment import flip_horizontal
+    from asl.hand_model import HandFeatures
+
+    rng = np.random.default_rng(91)
+    clip = rng.normal(size=(C.SEQ_LEN, C.FEATURE_DIM)).astype(np.float32)
+    clip[:, C.LH_SLICE] = 0
+    features = HandFeatures()
+    original, mirror = features(torch.from_numpy(np.stack([clip, flip_horizontal(clip)])))
+    torch.testing.assert_close(original, mirror)
+
+
+def test_duplicate_video_prefers_held_out_segment(tmp_path, monkeypatch):
+    import json
+    from asl.dataset import _select_instances
+
+    def instance(video_id, split, start):
+        (tmp_path / f"{video_id}.mp4").touch()
+        return dict(video_id=video_id, split=split, url="clip", frame_start=start, frame_end=-1)
+
+    data = [{"gloss": "hot", "instances": [instance("a", "train", 1),
+                                           instance("b", "test", 1),
+                                           instance("c", "train", 50)]}]
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(json.dumps(data))
+    monkeypatch.setattr(C, "WLASL_JSON", metadata)
+    monkeypatch.setattr(C, "WLASL_VIDEO_DIR", tmp_path)
+    monkeypatch.setattr(C, "MIN_SAMPLES_PER_GLOSS", 1)
+    assert [i["video_id"] for i in _select_instances()["hot"]] == ["b", "c"]
+
+
+def test_hand_checkpoint_preserves_logits(tmp_path):
+    import torch
+    from asl.hand_kernel import HandKernel
+    from asl.hand_model import HandConv, HandEnsemble
+    from asl.model import load_model, save_model
+
+    X, y = _synthetic_dataset(n_per_class=3, T=C.SEQ_LEN)
+    model = HandEnsemble([HandConv(3)], HandKernel.fit(X, y, 3)).eval()
+    labels = ["a", "b", "c"]
+    weights, names = tmp_path / "sign_lstm.pt", tmp_path / "labels.json"
+    save_model(model, labels, weights, names)
+    loaded, loaded_labels = load_model(weights, names)
+    assert loaded_labels == labels
+    with torch.no_grad():
+        x = torch.from_numpy(X[:2])
+        torch.testing.assert_close(loaded(x), model(x))

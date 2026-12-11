@@ -3,142 +3,295 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SignSpeak — Real-time ASL Sign Recognizer</title>
+  <title>SignSpeak: sign at your camera, it writes the word</title>
+  <meta name="description" content="Sign a word at your camera and SignSpeak writes it down. It knows 18 American Sign Language signs and runs entirely in your browser." />
+  <meta name="theme-color" content="#ECEFF3" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='88'>🤟</text></svg>" />
-  <meta name="description" content="Real-time, word-level American Sign Language recognition that runs entirely in your browser. MediaPipe skeleton + LSTM, trained on WLASL." />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://asl-web-one.vercel.app/" />
+  <meta property="og:title" content="SignSpeak: sign at your camera, it writes the word" />
+  <meta property="og:description" content="18 American Sign Language signs, recognized live in your browser. Pick a sign, watch how it moves, then try it yourself." />
+  <meta property="og:image" content="https://asl-web-one.vercel.app/og.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://asl-web-one.vercel.app/og.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap" rel="stylesheet" />
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="preconnect" href="https://storage.googleapis.com" crossorigin />
+
   <style>
     :root {
-      --bg: #0a0a0b;
-      --panel: rgba(255, 255, 255, 0.03);
-      --border: rgba(255, 255, 255, 0.08);
-      --text: #ededed;
-      --muted: #8a8a8a;
-      --accent: #34d399;
-      --blue: #60a5fa;
+      --paper: #ECEFF3;
+      --sheet: #F7F8FA;
+      --ink: #111A2E;
+      --muted: #5A6377;
+      --rule: #D3D8E0;
+      --cobalt: #2A4BD7;
+      --marigold: #E8A317;
+      --moss: #1F8A5B;
+      --stage: #0E1424;
+      --radius-lg: 18px;
+      --radius-sm: 8px;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    [hidden] { display: none !important; }
+    html { -webkit-text-size-adjust: 100%; }
     body {
-      background: var(--bg);
-      color: var(--text);
-      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: "Archivo", ui-sans-serif, system-ui, -apple-system, sans-serif;
+      font-variation-settings: "wdth" 100;
+      font-size: 16px;
+      line-height: 1.5;
       min-height: 100vh;
       -webkit-font-smoothing: antialiased;
     }
-    .bg-grid {
-      position: fixed; inset: 0; z-index: 0; pointer-events: none;
-      background-image:
-        linear-gradient(to right, rgba(255,255,255,0.025) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(255,255,255,0.025) 1px, transparent 1px);
-      background-size: 64px 64px;
-      mask-image: radial-gradient(ellipse at center, black 20%, transparent 75%);
+    a { color: var(--cobalt); text-underline-offset: 3px; }
+    :focus-visible { outline: 3px solid var(--cobalt); outline-offset: 2px; }
+
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 36px 28px 64px; }
+
+    header { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .brand {
+      font-size: 22px; font-weight: 800; letter-spacing: -0.01em;
+      font-variation-settings: "wdth" 120;
     }
-    .wrap { position: relative; z-index: 1; max-width: 1040px; margin: 0 auto; padding: 48px 24px 80px; }
-    header { margin-bottom: 28px; }
-    .eyebrow { color: var(--blue); font-size: 13px; font-weight: 600; letter-spacing: 0.04em; }
-    h1 { font-size: clamp(32px, 6vw, 52px); font-weight: 650; letter-spacing: -0.03em; margin: 10px 0 12px; }
-    h1 .it { font-family: ui-serif, Georgia, serif; font-style: italic; font-weight: 400; color: #b8b8b8; }
-    .sub { color: var(--muted); max-width: 620px; line-height: 1.6; font-size: 16px; }
-    .grid { display: grid; grid-template-columns: 1fr; gap: 20px; margin-top: 32px; }
-    @media (min-width: 880px) { .grid { grid-template-columns: 1.4fr 1fr; } }
-    .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; overflow: hidden; }
-    .stage { position: relative; aspect-ratio: 4 / 3; background: #050505; }
-    .stage video, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-    .stage video, .stage canvas { transform: scaleX(-1); } /* mirror, like a selfie view */
+    .header-links { display: flex; gap: 18px; font-size: 14px; }
+    .header-links a { color: var(--muted); text-decoration: none; }
+    .header-links a:hover { color: var(--ink); text-decoration: underline; }
+
+    .intro { margin: 28px 0 28px; max-width: 34em; }
+    .intro h1 {
+      font-size: clamp(30px, 4vw, 44px); line-height: 1.04; font-weight: 760;
+      letter-spacing: -0.025em; font-variation-settings: "wdth" 108;
+    }
+    .intro p { margin-top: 12px; color: var(--muted); font-size: 17px; max-width: 31em; }
+
+    .layout { display: grid; gap: 22px; grid-template-columns: 1fr; }
+    @media (min-width: 940px) { .layout { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; } }
+
+    /* Camera column */
+    .camera { background: var(--stage); border-radius: var(--radius-lg); overflow: hidden; color: #E8ECF4; }
+    .stage { position: relative; aspect-ratio: 4 / 3; background: var(--stage); }
+    .stage video, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+    .stage-msg {
+      position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 16px; text-align: center; padding: 28px; font-size: 16px; color: #B9C1D1;
+    }
+    .stage-msg strong { color: #fff; font-weight: 650; font-size: 18px; }
+    .loadbar { width: 180px; height: 4px; background: rgba(255,255,255,0.12); border-radius: 4px; overflow: hidden; }
+    .loadbar span { display: block; height: 100%; width: 30%; background: #8EA2FF; border-radius: 4px; animation: slide 1.1s ease-in-out infinite; }
+    @keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(330%); } }
     .hint {
       position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%);
-      background: rgba(0,0,0,0.6); color: var(--text); font-size: 13px;
-      padding: 6px 12px; border-radius: 99px; white-space: nowrap;
+      background: rgba(14, 20, 36, 0.78); color: #fff; font-size: 14px;
+      padding: 7px 14px; border-radius: 99px; white-space: nowrap; max-width: calc(100% - 24px);
+      overflow: hidden; text-overflow: ellipsis;
     }
-    .overlay-msg {
-      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-      text-align: center; padding: 24px; color: var(--muted); font-size: 15px; line-height: 1.6;
-    }
-    .controls { display: flex; gap: 10px; padding: 16px; border-top: 1px solid var(--border); align-items: center; }
+    .readout { position: absolute; left: 14px; top: 14px; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+    .tag { background: rgba(14, 20, 36, 0.78); border-radius: 99px; padding: 4px 11px; font-size: 13px; color: #C9D0DE; width: fit-content; }
+    .tag.live::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #FF5A5F; margin-right: 7px; vertical-align: 1px; }
+
+    .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 14px 16px; border-top: 1px solid rgba(255,255,255,0.08); }
     button {
-      font: inherit; font-weight: 600; font-size: 14px; cursor: pointer;
-      border: 1px solid var(--border); background: rgba(255,255,255,0.05); color: var(--text);
-      padding: 10px 18px; border-radius: 10px; transition: background 0.15s, opacity 0.15s;
+      font: inherit; font-weight: 650; font-size: 15px; cursor: pointer; border-radius: 10px;
+      padding: 10px 18px; border: 1px solid transparent; transition: background-color 0.15s, color 0.15s, border-color 0.15s;
     }
-    button:hover:not(:disabled) { background: rgba(255,255,255,0.1); }
-    button:disabled { opacity: 0.4; cursor: not-allowed; }
-    button.primary { background: var(--accent); border-color: transparent; color: #052e1b; }
-    button.primary:hover:not(:disabled) { background: #4ade80; }
-    .fps { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-    .side { display: flex; flex-direction: column; gap: 20px; }
-    .card { padding: 20px; }
-    .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 14px; font-weight: 600; }
-    .word { font-size: 40px; font-weight: 650; letter-spacing: -0.02em; min-height: 48px; }
-    .word.empty { color: #3a3a3a; font-weight: 400; font-size: 22px; }
-    .topk { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
-    .bar-row { display: flex; align-items: center; gap: 10px; font-size: 13px; }
-    .bar-row .name { width: 78px; color: var(--muted); }
-    .bar-track { flex: 1; height: 7px; background: rgba(255,255,255,0.06); border-radius: 99px; overflow: hidden; }
-    .bar-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width 0.12s linear; }
-    .bar-row .pct { width: 42px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
-    .phrase { font-size: 18px; line-height: 1.5; min-height: 27px; }
-    .phrase.empty { color: #3a3a3a; font-size: 15px; }
-    .vocab { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 4px; }
-    .chip { font-size: 12px; color: var(--muted); border: 1px solid var(--border); border-radius: 99px; padding: 3px 10px; }
-    .foot { margin-top: 36px; color: #6a6a6a; font-size: 13px; line-height: 1.7; max-width: 720px; }
-    .foot a { color: var(--blue); text-decoration: none; }
-    .foot a:hover { text-decoration: underline; }
-    .status-dot { display: inline-block; width: 7px; height: 7px; border-radius: 99px; background: var(--muted); margin-right: 7px; }
-    .status-dot.live { background: var(--accent); box-shadow: 0 0 0 3px rgba(52,211,153,0.18); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: var(--cobalt); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: #1F3CB8; }
+    .btn-quiet { background: transparent; color: #C9D0DE; border-color: rgba(255,255,255,0.16); }
+    .btn-quiet:hover:not(:disabled) { background: rgba(255,255,255,0.08); color: #fff; }
+    .fps { margin-left: auto; font-size: 13px; color: #7F8AA3; font-variant-numeric: tabular-nums; }
+
+    .result { padding: 18px 20px 22px; border-top: 1px solid rgba(255,255,255,0.08); display: grid; gap: 18px; grid-template-columns: 1fr; }
+    @media (min-width: 600px) { .result { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+    .result h2 { font-size: 14px; font-weight: 500; color: #8E99B0; margin-bottom: 6px; }
+    .word {
+      font-size: clamp(40px, 6vw, 64px); line-height: 1; font-weight: 800; letter-spacing: -0.02em;
+      font-variation-settings: "wdth" 125; color: #fff; min-height: 1em; overflow-wrap: anywhere;
+    }
+    .word.empty { color: #8E99B0; font-size: 22px; font-weight: 500; font-variation-settings: "wdth" 100; letter-spacing: 0; padding-top: 10px; }
+    .word.flash { animation: flash 0.6s ease-out; }
+    @keyframes flash { from { color: #8EA2FF; } to { color: #fff; } }
+    .topk { display: grid; gap: 7px; margin-top: 4px; }
+    .bar-row { display: grid; grid-template-columns: 78px 1fr 40px; align-items: center; gap: 10px; font-size: 14px; color: #B9C1D1; }
+    .track { height: 8px; background: rgba(255,255,255,0.08); border-radius: 8px; overflow: hidden; }
+    .fill { display: block; height: 100%; background: #8EA2FF; border-radius: 8px; transition: width 0.12s linear; }
+    .pct { text-align: right; font-variant-numeric: tabular-nums; color: #7F8AA3; }
+    .sentence-row { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; }
+    .sentence { flex: 1; font-size: 18px; color: #fff; min-height: 27px; overflow-wrap: anywhere; }
+    .sentence.empty { color: #8E99B0; font-size: 15px; }
+    .btn-small { font-size: 13px; padding: 6px 12px; }
+
+    /* Learn column */
+    .learn { background: var(--sheet); border: 1px solid var(--rule); border-radius: var(--radius-lg); padding: 22px; }
+    .learn h2 { font-size: 21px; font-weight: 720; letter-spacing: -0.01em; font-variation-settings: "wdth" 108; }
+    .learn .lede { color: var(--muted); font-size: 15px; margin-top: 4px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 16px; }
+    .chip {
+      font-size: 14px; font-weight: 550; padding: 6px 12px; border-radius: 99px;
+      background: #fff; color: var(--ink); border: 1px solid var(--rule);
+    }
+    .chip:hover { border-color: var(--ink); }
+    .chip[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+    .chip.done::after { content: " ✓"; color: var(--moss); font-weight: 800; }
+    .chip.done[aria-pressed="true"]::after { color: #7FE0B0; }
+
+    .study { margin-top: 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    .figure { position: relative; background: #fff; border: 1px solid var(--rule); border-radius: 14px; overflow: hidden; }
+    .figure canvas { display: block; width: 100%; height: auto; aspect-ratio: 600 / 560; }
+    .figure-cap {
+      position: absolute; left: 14px; top: 10px; font-size: 30px; font-weight: 800; letter-spacing: -0.02em;
+      font-variation-settings: "wdth" 118;
+    }
+    .figure-ctrl { position: absolute; right: 10px; top: 10px; display: flex; gap: 6px; }
+    .btn-ghost { background: #fff; color: var(--ink); border-color: var(--rule); font-size: 13px; padding: 6px 11px; }
+    .btn-ghost:hover { border-color: var(--ink); }
+    .legend { font-size: 12px; color: var(--muted); display: flex; gap: 14px; padding: 8px 14px 10px; border-top: 1px solid var(--rule); }
+    .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
+
+    .feedback {
+      border-radius: 12px; padding: 13px 15px; font-size: 15px; background: #fff; border: 1px solid var(--rule);
+      min-height: 50px; display: flex; align-items: center; gap: 12px; justify-content: space-between;
+    }
+    .feedback.match { background: #E3F4EB; border-color: #A9D8BF; color: #0E5536; }
+    .feedback.close { background: #FFF5DF; border-color: #EBCF8E; color: #6A4A06; }
+    .feedback.miss { background: #F2F4F8; }
+    .feedback .btn-primary { font-size: 14px; padding: 7px 14px; flex-shrink: 0; }
+    .score { font-size: 14px; color: var(--muted); }
+
+    .tips { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--rule); font-size: 14px; color: var(--muted); }
+    .tips ul { list-style: none; display: grid; gap: 6px; }
+    .tips li { padding-left: 16px; position: relative; }
+    .tips li::before { content: ""; position: absolute; left: 2px; top: 0.62em; width: 6px; height: 6px; border-radius: 50%; background: var(--rule); }
+
+    footer { margin-top: 44px; display: grid; gap: 28px; grid-template-columns: 1fr; color: var(--muted); font-size: 15px; }
+    @media (min-width: 820px) { footer { grid-template-columns: 1fr 1fr; } }
+    footer h3 { color: var(--ink); font-size: 16px; font-weight: 700; margin-bottom: 6px; }
+    footer p + p { margin-top: 8px; }
+    .credit { grid-column: 1 / -1; font-size: 14px; border-top: 1px solid var(--rule); padding-top: 18px; }
+
+    @media (max-width: 560px) {
+      .wrap { padding: 22px 16px 48px; }
+      .intro { margin: 20px 0; }
+      .learn { padding: 16px; }
+      .fps { display: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .loadbar span, .word.flash { animation: none; }
+    }
   </style>
 </head>
 <body>
-  <div class="bg-grid"></div>
   <div class="wrap">
     <header>
-      <div class="eyebrow">Live demo · runs entirely in your browser</div>
-      <h1>SignSpeak<span class="it"> — real-time ASL recognition</span></h1>
-      <p class="sub">
-        Allow camera access and sign one of the words below. Every frame is reduced to a
-        MediaPipe skeleton before it reaches the model, so a bidirectional LSTM trained on the
-        WLASL dataset recognizes <em>you</em> — no video ever leaves your device.
-      </p>
+      <div class="brand">SignSpeak</div>
+      <nav class="header-links">
+        <a href="#how">How it works</a>
+        <a href="https://github.com/UnmannedArchive/signspeak" target="_blank" rel="noopener">Source code</a>
+      </nav>
     </header>
 
-    <div class="grid">
-      <div class="panel">
-        <div class="stage">
+    <section class="intro">
+      <h1>Sign a word at your camera. SignSpeak writes it down.</h1>
+      <p>It knows 18 American Sign Language signs. Pick a sign, watch how it moves, then sign it back. Everything runs in your browser, so your video never leaves your device.</p>
+    </section>
+
+    <main class="layout">
+      <section class="camera" aria-label="Camera">
+        <div class="stage" id="stage">
           <video id="video" playsinline muted></video>
           <canvas id="overlay"></canvas>
-          <div class="overlay-msg" id="msg">Loading model…</div>
+          <div class="readout" id="readout" hidden><span class="tag live">Live</span></div>
+          <div class="stage-msg" id="msg" role="status" aria-atomic="true">
+            <strong>Loading the hand tracker</strong>
+            <span id="msgDetail">About 20 MB, once. Then it works offline.</span>
+            <div class="loadbar" id="loadbar"><span></span></div>
+          </div>
           <div class="hint" id="hint" hidden></div>
         </div>
-        <div class="controls">
-          <button id="startBtn" class="primary" disabled>Start camera</button>
-          <button id="clearBtn">Clear sentence</button>
-          <span class="fps"><span class="status-dot" id="dot"></span><span id="fps">—</span></span>
+        <div class="bar">
+          <button id="startBtn" class="btn-primary" disabled>Start camera</button>
+          <button id="stopBtn" class="btn-quiet" hidden>Stop camera</button>
+          <span class="fps" id="fps" aria-hidden="true"></span>
         </div>
-      </div>
+        <div class="result">
+          <div>
+            <h2>It read</h2>
+            <div class="word empty" id="word" aria-live="polite">nothing yet</div>
+          </div>
+          <div>
+            <h2>Top guesses</h2>
+            <div class="topk" id="topk"></div>
+          </div>
+          <div class="sentence-row">
+            <div class="sentence empty" id="sentence">Words you sign collect here.</div>
+            <button id="clearBtn" class="btn-quiet btn-small" hidden>Clear</button>
+          </div>
+        </div>
+      </section>
 
-      <div class="side">
-        <div class="panel card">
-          <h2>Current sign</h2>
-          <div class="word empty" id="word">—</div>
-          <div class="topk" id="topk"></div>
-        </div>
-        <div class="panel card">
-          <h2>Sentence</h2>
-          <div class="phrase empty" id="phrase">Signs you commit will collect here.</div>
-        </div>
-        <div class="panel card">
-          <h2>Vocabulary (18 signs)</h2>
-          <div class="vocab" id="vocab"></div>
-        </div>
-      </div>
-    </div>
+      <section class="learn" aria-labelledby="learnTitle">
+        <h2 id="learnTitle">Learn a sign</h2>
+        <p class="lede">Pick a word. The figure is a real signer, traced from video.</p>
+        <div class="chips" id="chips" role="group" aria-label="Signs"></div>
 
-    <p class="foot">
-      Word-level recognition across 18 signs, ~8× the random baseline — a deliberately scoped
-      proof of concept, not a finished translator, so expect misses. Same MediaPipe→LSTM pipeline
-      as the desktop tool, ported to run client-side with ONNX Runtime Web.
-      <a href="https://github.com/UnmannedArchive/signspeak" target="_blank" rel="noopener">View the source on GitHub →</a>
-    </p>
+        <div class="study">
+          <div class="figure">
+            <canvas id="refCanvas" width="600" height="560" role="img" aria-label="Animated figure showing the sign"></canvas>
+            <div class="figure-cap" id="refWord"></div>
+            <div class="figure-ctrl">
+              <button class="btn-ghost" id="slowBtn" aria-pressed="false">Slow</button>
+              <button class="btn-ghost" id="replayBtn">Replay</button>
+            </div>
+            <div class="legend" aria-hidden="true">
+              <span><i style="background:var(--cobalt)"></i>Right hand</span>
+              <span><i style="background:var(--marigold)"></i>Left hand</span>
+            </div>
+          </div>
+          <div class="feedback" id="feedback" aria-live="polite">Start the camera, then copy the figure.</div>
+          <div class="score" id="score"></div>
+        </div>
+
+        <div class="tips">
+          <ul>
+            <li>Keep your head, shoulders and hands in the frame.</li>
+            <li>Start with your hands down, sign once, then lower them. That pause is how it knows you finished.</li>
+            <li>Either hand works. Good light helps more than anything else.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer id="how">
+      <div>
+        <h3>How it works</h3>
+        <p>Each camera frame is turned into a stick figure of your shoulders, arms and hands with Google's MediaPipe. A small neural network reads the last few seconds of that motion and picks the closest of the 18 signs.</p>
+        <p>Because the network only ever sees the stick figure, it was trained on videos of other signers and still works on you.</p>
+      </div>
+      <div>
+        <h3>What it can't do</h3>
+        <p>It recognizes single, isolated signs from a fixed list of 18. It doesn't translate full ASL, which also carries meaning in facial expression, space and grammar. It learned from about 17 example videos per sign, so it will still miss some. Slower, clearer signs work best.</p>
+        <p>Trained on the <a href="https://dxli94.github.io/WLASL/" target="_blank" rel="noopener">WLASL</a> research dataset.</p>
+      </div>
+      <p class="credit">Built by <a href="https://josephsolomon.dev" target="_blank" rel="noopener">Joseph Solomon</a>. <a href="https://github.com/UnmannedArchive/signspeak" target="_blank" rel="noopener">Source on GitHub</a>.</p>
+    </footer>
   </div>
 
-  <script type="module" src="./app.js"></script>
+  <script type="module">
+    import("./app.js").catch((e) => {
+      console.error(e);
+      const msg = document.getElementById("msg");
+      msg.querySelector("strong").textContent = "The demo couldn't load";
+      document.getElementById("msgDetail").textContent = "Check your connection and reload the page.";
+      document.getElementById("loadbar").hidden = true;
+    });
+  </script>
 </body>
 </html>

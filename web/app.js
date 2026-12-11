@@ -1,13 +1,14 @@
-// SignSpeak — in-browser ASL recognizer.
+// SignSpeak: in-browser ASL recognizer.
 // Ports the desktop pipeline (asl/landmarks.py + asl/infer_live.py) to the browser:
-//   webcam -> MediaPipe Holistic -> normalized 258-d skeleton -> ONNX LSTM -> word.
-// The model files come from scripts/export_onnx.py; constants mirror asl/config.py.
+//   webcam -> MediaPipe Holistic -> normalized 258-d skeleton -> ONNX model -> word.
+// Model files come from scripts/export_onnx.py, reference.json from
+// scripts/export_reference.py; constants mirror asl/config.py.
 import { FilesetResolver, HolisticLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/vision_bundle.mjs";
 import * as ort from "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.mjs";
 
 ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
 // Single-threaded avoids the SharedArrayBuffer / cross-origin-isolation requirement,
-// so this works on any static host. The model is tiny — no meaningful perf cost.
+// so this works on any static host. The model is tiny, so it costs nothing noticeable.
 ort.env.wasm.numThreads = 1;
 
 const HOLISTIC_TASK =
@@ -31,19 +32,14 @@ const HAND_CONNECTIONS = [
 ];
 const POSE_CONNECTIONS = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24]];
 
+const $ = (id) => document.getElementById(id);
 const els = {
-  video: document.getElementById("video"),
-  canvas: document.getElementById("overlay"),
-  msg: document.getElementById("msg"),
-  hint: document.getElementById("hint"),
-  start: document.getElementById("startBtn"),
-  clear: document.getElementById("clearBtn"),
-  word: document.getElementById("word"),
-  topk: document.getElementById("topk"),
-  phrase: document.getElementById("phrase"),
-  vocab: document.getElementById("vocab"),
-  fps: document.getElementById("fps"),
-  dot: document.getElementById("dot"),
+  video: $("video"), canvas: $("overlay"), stage: $("stage"),
+  msg: $("msg"), msgDetail: $("msgDetail"), loadbar: $("loadbar"), hint: $("hint"), readout: $("readout"),
+  start: $("startBtn"), stop: $("stopBtn"), clear: $("clearBtn"), fps: $("fps"),
+  word: $("word"), topk: $("topk"), sentence: $("sentence"),
+  chips: $("chips"), refCanvas: $("refCanvas"), refWord: $("refWord"),
+  replay: $("replayBtn"), slow: $("slowBtn"), feedback: $("feedback"), score: $("score"),
 };
 const ctx = els.canvas.getContext("2d");
 
@@ -51,6 +47,7 @@ let labels = [];
 let landmarker = null;
 let session = null;
 let running = false;
+let stream = null;
 
 // --- Feature math (port of normalize_landmarks) ---------------------------
 function normalize(pose, lh, rh, lhOK, rhOK) {
@@ -158,12 +155,232 @@ const segmenter = new SignSegmenter();
 const glosses = [];
 let prev = null; // {t, vec} of the last frame with a hand
 
-// --- Init -----------------------------------------------------------------
-async function init() {
-  try {
-    labels = await (await fetch("./labels.json")).json();
-    els.vocab.innerHTML = labels.map((l) => `<span class="chip">${l}</span>`).join("");
+// --- Practice state -------------------------------------------------------
+const DONE_KEY = "signspeak:matched";
+const matched = new Set();
+try {
+  const saved = JSON.parse(localStorage.getItem(DONE_KEY) || "[]");
+  if (Array.isArray(saved)) saved.forEach((w) => matched.add(w));
+} catch { /* storage blocked (private mode) or corrupt: keep progress in memory */ }
+function saveMatched() {
+  try { localStorage.setItem(DONE_KEY, JSON.stringify([...matched])); } catch { /* in-memory only */ }
+}
+let target = null;
+let celebrateUntil = 0; // keep "Got it" on screen briefly after a match
 
+function setTarget(word) {
+  target = word;
+  celebrateUntil = 0;
+  for (const chip of els.chips.children) {
+    chip.setAttribute("aria-pressed", String(chip.dataset.word === word));
+  }
+  els.refWord.textContent = word;
+  ref.play(word);
+  setFeedback("idle");
+}
+
+function setFeedback(kind, read, rank) {
+  const fb = els.feedback;
+  fb.className = "feedback" + (kind === "idle" ? "" : " " + kind);
+  fb.replaceChildren();
+  const text = document.createElement("span");
+  if (kind === "idle") {
+    text.textContent = running
+      ? `Your turn: sign “${target}”, then lower your hands.`
+      : "Start the camera, then copy the figure. It's flipped like a mirror, same as your camera view.";
+  } else if (kind === "match") {
+    text.textContent = `Got it. That was “${target}”.`;
+  } else if (kind === "close") {
+    text.textContent = `Close. It read “${read}”, and “${target}” was its ${rank === 1 ? "second" : "third"} guess. Try once more.`;
+  } else {
+    text.textContent = read
+      ? `It read “${read}”. Watch the figure again and try once more.`
+      : "Not sure what that was. Try again, a little slower.";
+  }
+  fb.append(text);
+  if (kind === "match") {
+    const next = document.createElement("button");
+    next.className = "btn-primary";
+    next.textContent = "Next sign";
+    next.addEventListener("click", () => {
+      const w = nextTarget();
+      setTarget(w);
+      els.chips.querySelector(`[data-word="${w}"]`)?.focus();
+    });
+    fb.append(next);
+  }
+}
+
+function nextTarget() {
+  const left = labels.filter((l) => !matched.has(l) && l !== target);
+  const pool = left.length ? left : labels.filter((l) => l !== target);
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function renderScore() {
+  for (const chip of els.chips.children) chip.classList.toggle("done", matched.has(chip.dataset.word));
+  els.score.textContent = matched.size
+    ? `You've signed ${matched.size} of ${labels.length} words.` + (matched.size === labels.length ? " All of them." : "")
+    : "";
+}
+
+function judge(ranked) {
+  // ranked: [[idx, prob], ...] for the sign that just ended.
+  if (!target || performance.now() < celebrateUntil) return;
+  const words = ranked.map(([i]) => labels[i]);
+  const [, topConf] = ranked[0];
+  if (words[0] === target && topConf >= CONF_THRESHOLD) {
+    matched.add(target);
+    saveMatched();
+    renderScore();
+    setFeedback("match");
+    celebrateUntil = performance.now() + 3000;
+  } else if (words.indexOf(target) > 0) {
+    setFeedback("close", words[0], words.indexOf(target));
+  } else {
+    setFeedback("miss", topConf >= CONF_THRESHOLD ? words[0] : null);
+  }
+}
+
+// --- Reference figure (chronophotograph-style playback) --------------------
+// Coordinates in reference.json are shoulder-width units, centered between the
+// shoulders, y down. The figure is drawn mirrored, matching the selfie view.
+const ref = (() => {
+  const c = els.refCanvas, g = c.getContext("2d");
+  const X0 = -1.6, X1 = 1.6, Y0 = -1.85, Y1 = 1.137; // crops at the waist; matches the canvas aspect
+  const TRAIL = 7, HOLD_S = 0.9;
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let data = null, frames = null, t0 = 0, raf = 0, speed = 1;
+
+  // Mirrored, like the camera view, so visitors copy it with the same hand.
+  const px = (x) => ((X1 - x) / (X1 - X0)) * c.width;
+  const py = (y) => ((y - Y0) / (Y1 - Y0)) * c.height;
+  const pts = (flat) => {
+    const out = [];
+    for (let i = 0; i < flat.length; i += 2) out.push([px(flat[i]), py(flat[i + 1])]);
+    return out;
+  };
+
+  function lerpFlat(a, b, w) {
+    if (!a || !b) return w < 0.5 ? a : b;
+    const out = new Array(a.length);
+    for (let i = 0; i < a.length; i++) out[i] = a[i] + (b[i] - a[i]) * w;
+    return out;
+  }
+  function frameAt(f) {
+    const i = Math.min(Math.floor(f), frames.length - 1), j = Math.min(i + 1, frames.length - 1), w = f - i;
+    return { p: lerpFlat(frames[i].p, frames[j].p, w), l: lerpFlat(frames[i].l, frames[j].l, w), r: lerpFlat(frames[i].r, frames[j].r, w) };
+  }
+
+  function drawHand(flat, color, alpha, joints) {
+    if (!flat) return;
+    const p = pts(flat);
+    g.globalAlpha = alpha;
+    g.strokeStyle = color; g.fillStyle = color; g.lineWidth = joints ? 4 : 3; g.lineCap = "round";
+    g.beginPath();
+    for (const [a, b] of HAND_CONNECTIONS) { g.moveTo(...p[a]); g.lineTo(...p[b]); }
+    g.stroke();
+    if (joints) for (const q of p) { g.beginPath(); g.arc(q[0], q[1], 4, 0, Math.PI * 2); g.fill(); }
+    g.globalAlpha = 1;
+  }
+
+  function drawBody(flat, lHand, rHand) {
+    // pose_idx order: nose, Lsh, Rsh, Lel, Rel, Lwr, Rwr, Lhip, Rhip (MediaPipe's
+    // left = the signer's left).
+    let [nose, ls, rs, le, re, lw, rw, lh, rh] = pts(flat);
+    // End each arm at its hand's wrist when tracked; the pose and hand models
+    // don't always agree on where the wrist is.
+    if (lHand) lw = [px(lHand[0]), py(lHand[1])];
+    if (rHand) rw = [px(rHand[0]), py(rHand[1])];
+    const unit = Math.abs(px(1) - px(0));
+    g.strokeStyle = "rgba(17,26,46,0.55)"; g.fillStyle = "rgba(17,26,46,0.08)"; g.lineWidth = 5; g.lineCap = "round"; g.lineJoin = "round";
+    // torso
+    g.beginPath(); g.moveTo(...ls); g.lineTo(...rs); g.lineTo(...rh); g.lineTo(...lh); g.closePath(); g.fill(); g.stroke();
+    // arms
+    g.beginPath(); g.moveTo(...ls); g.lineTo(...le); g.lineTo(...lw); g.moveTo(...rs); g.lineTo(...re); g.lineTo(...rw); g.stroke();
+    // head
+    g.beginPath(); g.arc(nose[0], nose[1], unit * 0.27, 0, Math.PI * 2); g.fill(); g.stroke();
+  }
+
+  function render(f) {
+    g.clearRect(0, 0, c.width, c.height);
+    const cur = frameAt(f);
+    drawBody(cur.p, cur.l, cur.r);
+    // Trails: earlier positions of each hand, fading out.
+    for (let k = TRAIL; k >= 1; k--) {
+      const past = f - k * 1.2;
+      if (past < 0) continue;
+      const fr = frameAt(past), a = 0.22 * (1 - k / (TRAIL + 1));
+      drawHand(fr.r, "#2A4BD7", a, false);
+      drawHand(fr.l, "#E8A317", a, false);
+    }
+    drawHand(cur.r, "#2A4BD7", 1, true);
+    drawHand(cur.l, "#E8A317", 1, true);
+  }
+
+  function loop(now) {
+    const fps = data.fps * speed;
+    const dur = (frames.length - 1) / fps;
+    let t = Math.max(0, (now - t0) / 1000); // rAF timestamps can predate t0
+    if (t > dur + HOLD_S) {
+      if (reduced) { render(frames.length - 1); return; } // play once
+      t0 = now; t = 0;
+    }
+    render(Math.min(t, dur) * fps);
+    raf = requestAnimationFrame(loop);
+  }
+
+  return {
+    async load() { data = await (await fetch("./reference.json")).json(); },
+    play(word) {
+      if (!data?.signs[word]) return;
+      // Loop only the part where a hand is visible (clips start and end at rest).
+      const all = data.signs[word].frames;
+      const has = all.map((f) => !!(f.l || f.r));
+      const lo = Math.max(0, has.indexOf(true) - 2);
+      const hi = Math.min(all.length, has.lastIndexOf(true) + 3);
+      frames = hi - lo >= 6 ? all.slice(lo, hi) : all;
+      cancelAnimationFrame(raf);
+      t0 = performance.now();
+      raf = requestAnimationFrame(loop);
+    },
+    replay() { if (frames) { cancelAnimationFrame(raf); t0 = performance.now(); raf = requestAnimationFrame(loop); } },
+    setSpeed(s) { speed = s; this.replay(); },
+  };
+})();
+
+// --- Init -----------------------------------------------------------------
+function showMsg(title, detail, loading = false) {
+  els.msg.hidden = false;
+  els.msg.querySelector("strong").textContent = title;
+  els.msgDetail.textContent = detail;
+  els.loadbar.hidden = !loading;
+}
+
+async function init() {
+  // The practice panel works before the camera or the models are ready.
+  try {
+    [labels] = await Promise.all([(await fetch("./labels.json")).json(), ref.load()]);
+  } catch (e) {
+    console.error(e);
+    showMsg("Couldn't load the demo", "Check your connection and reload the page.");
+    return;
+  }
+  for (const word of labels) {
+    const b = document.createElement("button");
+    b.className = "chip"; b.dataset.word = word; b.textContent = word;
+    b.setAttribute("aria-pressed", "false");
+    b.addEventListener("click", () => setTarget(word));
+    els.chips.append(b);
+  }
+  renderScore();
+  setTarget(labels.includes("yes") ? "yes" : labels[0]);
+
+  if (!navigator.mediaDevices?.getUserMedia) {
+    showMsg("This browser can't use a camera here", "Open the page in Chrome, Safari or Firefox.");
+    return;
+  }
+  try {
     const vision = await FilesetResolver.forVisionTasks(
       "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm"
     );
@@ -177,58 +394,110 @@ async function init() {
       }),
       ort.InferenceSession.create("./sign_lstm.onnx", { executionProviders: ["wasm"] }),
     ]);
-
-    if (!navigator.mediaDevices?.getUserMedia) {
-      els.msg.textContent = "This browser can't open a camera here. Try Chrome, Safari, or Firefox over https.";
-      return;
-    }
-    els.msg.textContent = "Click “Start camera” and allow access.";
-    els.start.disabled = false;
   } catch (e) {
     console.error(e);
-    els.msg.textContent = "Failed to load the model: " + e.message;
+    showMsg("The hand tracker didn't load", "Reload the page. If it keeps failing, try Chrome on a laptop.");
+    return;
   }
+  showMsg("Ready", "Press Start camera and allow access when your browser asks.");
+  els.start.disabled = false;
 }
 
 async function start() {
   els.start.disabled = true;
-  els.msg.textContent = "Requesting camera…";
+  showMsg("Waiting for camera access", "Allow the camera when your browser asks.");
   try {
-    els.video.srcObject = await navigator.mediaDevices.getUserMedia({
-      video: { width: 640, height: 480 }, audio: false,
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } }, audio: false,
     });
+    els.video.srcObject = stream;
     await els.video.play();
   } catch (e) {
-    els.msg.textContent = "Camera access was blocked. Allow the camera for this site and reload.";
+    console.error(e);
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = null;
+    els.video.srcObject = null;
+    const denied = e.name === "NotAllowedError" || e.name === "SecurityError";
+    const inApp = /LinkedInApp|FBAN|FBAV|Instagram/i.test(navigator.userAgent);
+    showMsg(
+      denied ? "Camera access is blocked" : e.name === "NotFoundError" ? "No camera found" : "The camera didn't start",
+      inApp ? "In-app browsers often block the camera. Open this page in Safari or Chrome."
+        : denied ? "Allow the camera for this site in your browser's address bar, then press Start camera again."
+        : "Close other apps that use the camera, then press Start camera again."
+    );
     els.start.disabled = false;
     return;
   }
-  els.canvas.width = els.video.videoWidth;
-  els.canvas.height = els.video.videoHeight;
-  els.msg.style.display = "none";
-  els.dot.classList.add("live");
+  const { videoWidth: w, videoHeight: h } = els.video;
+  els.canvas.width = w; els.canvas.height = h;
+  els.stage.style.aspectRatio = `${w} / ${h}`;
+  els.msg.hidden = true;
+  els.readout.hidden = false;
+  els.start.hidden = true; els.stop.hidden = false; els.stop.focus();
   running = true;
+  // Phones pause the camera when the page is backgrounded or the track dies.
+  for (const t of stream.getVideoTracks()) t.addEventListener("ended", () => running && stop());
+  if (target) setFeedback("idle");
   scheduleFrame();
+}
+
+function stop() {
+  running = false;
+  cameraEpoch++;
+  if (frameId !== null) {
+    if (hasRVFC) els.video.cancelVideoFrameCallback(frameId); else cancelAnimationFrame(frameId);
+    frameId = null;
+  }
+  lastRanked = []; lastVideoTime = -1;
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = null;
+  els.video.srcObject = null;
+  ctx.clearRect(0, 0, els.canvas.width, els.canvas.height);
+  win.clear(); prev = null; segmenter.signingSince = segmenter.stillSince = null;
+  els.readout.hidden = true; els.hint.hidden = true;
+  const hadFocus = document.activeElement === els.stop;
+  els.stop.hidden = true; els.start.hidden = false; els.start.disabled = false;
+  if (hadFocus) els.start.focus();
+  els.fps.textContent = "";
+  renderTopk([]);
+  showMsg("Camera off", "Press Start camera to keep going.");
+  if (target) setFeedback("idle");
 }
 
 // Run once per *new camera frame*. requestAnimationFrame fires at the display's
-// rate (60–120 Hz), which would feed the same frame to the model 2–4 times.
+// rate (60-120 Hz), which would feed the same frame to the model 2-4 times.
 const hasRVFC = "requestVideoFrameCallback" in HTMLVideoElement.prototype;
 let lastVideoTime = -1, lastTs = -1, fps = 0, prevT = performance.now();
 
+let frameId = null, cameraEpoch = 0;
+
 function scheduleFrame() {
-  if (hasRVFC) els.video.requestVideoFrameCallback(onFrame);
-  else requestAnimationFrame(onFrame);
+  if (!running) return;
+  frameId = hasRVFC ? els.video.requestVideoFrameCallback(onFrame) : requestAnimationFrame(onFrame);
 }
 
 function onFrame() {
+  frameId = null;
   if (!running) return;
-  if (els.video.currentTime !== lastVideoTime) {
+  if (els.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && els.video.currentTime !== lastVideoTime) {
     lastVideoTime = els.video.currentTime;
-    processFrame();
+    try {
+      processFrame();
+    } catch (e) {
+      console.error(e);
+      fail();
+      return;
+    }
   }
   scheduleFrame();
 }
+
+function fail() {
+  stop();
+  showMsg("Recognition stopped unexpectedly", "Press Start camera to try again, or reload the page.");
+}
+
+document.addEventListener("visibilitychange", () => { if (document.hidden && running) stop(); });
 
 function first(arr) {
   if (!arr || arr.length === 0) return null;
@@ -261,39 +530,60 @@ function processFrame() {
     } else prev = null;
   } else prev = null;
   const ended = segmenter.update(speed, nowS);
+  const signing = segmenter.signingSince !== null;
 
-  els.hint.textContent = !poseOK ? "Step back so your shoulders are in frame"
-    : !(lhOK || rhOK) && segmenter.signingSince === null ? "Raise your hands to sign" : "";
-  els.hint.hidden = !els.hint.textContent;
+  const hint = !poseOK ? "Move back so your head and shoulders are in view"
+    : signing ? "Reading… lower your hands when you finish"
+    : !(lhOK || rhOK) ? "Raise your hands to sign" : "";
+  els.hint.textContent = hint;
+  els.hint.hidden = !hint;
 
-  if (win.ready() && (ended || segmenter.signingSince !== null)) infer(ended);
-  else if (segmenter.signingSince === null) renderTopk([]);
+  if (ended && !win.ready()) {
+    renderTopk([]);
+    if (target) setFeedback("miss");
+  } else if (win.ready() && (ended || signing)) infer(ended);
+  else if (!signing) renderTopk(lastRanked);
 
   const dt = (now - prevT) / 1000; prevT = now;
   if (dt > 0) fps = 0.9 * fps + 0.1 / dt;
   els.fps.textContent = fps.toFixed(0) + " fps";
 }
 
-let inferBusy = false, pendingCommit = false;
-async function infer(commit) {
-  if (inferBusy) { pendingCommit ||= commit; return; } // live bars may skip; commits wait
+// Live bars may skip frames while a run is in flight, but a finished sign never
+// does: its window is sampled the moment it ends and queued with the target it
+// was signed for, so a late result can't grade the wrong motion or word.
+let inferBusy = false, pendingCommit = null, lastRanked = [];
+async function infer(commit, queued = null) {
+  const job = queued || { sample: win.sample(), target, epoch: cameraEpoch };
+  if (inferBusy) { if (commit) pendingCommit = job; return; }
   inferBusy = true;
   try {
-    const tensor = new ort.Tensor("float32", win.sample(), [1, SEQ_LEN, FEATURE_DIM]);
+    const tensor = new ort.Tensor("float32", job.sample, [1, SEQ_LEN, FEATURE_DIM]);
     const out = await session.run({ landmarks: tensor });
+    if (job.epoch !== cameraEpoch) return; // camera stopped meanwhile
     const probs = softmax(Array.from(out.logits.data));
     const ranked = probs.map((p, i) => [i, p]).sort((a, b) => b[1] - a[1]).slice(0, 3);
-
-    const [topIdx, topConf] = ranked[0];
-    if (commit && topConf >= CONF_THRESHOLD) {
-      glosses.push(labels[topIdx]);
-      els.word.textContent = labels[topIdx]; els.word.classList.remove("empty");
-    }
     renderTopk(ranked);
-    renderPhrase();
+
+    if (commit) {
+      lastRanked = ranked;
+      const [topIdx, topConf] = ranked[0];
+      if (topConf >= CONF_THRESHOLD) {
+        glosses.push(labels[topIdx]);
+        els.word.textContent = labels[topIdx];
+        els.word.classList.remove("empty", "flash");
+        void els.word.offsetWidth; // restart the flash animation
+        els.word.classList.add("flash");
+        renderSentence();
+      }
+      if (job.target === target) judge(ranked);
+    }
+  } catch (e) {
+    console.error(e);
+    fail();
   } finally {
     inferBusy = false;
-    if (pendingCommit) { pendingCommit = false; infer(true); }
+    if (pendingCommit) { const next = pendingCommit; pendingCommit = null; infer(true, next); }
   }
 }
 
@@ -302,38 +592,51 @@ function draw(pose, lh, rh) {
   const { width: w, height: h } = els.canvas;
   ctx.clearRect(0, 0, w, h);
   const line = (pts, conns, color, r) => {
-    ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 2;
+    ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 2.5;
     for (const [a, b] of conns) {
       ctx.beginPath(); ctx.moveTo(pts[a].x * w, pts[a].y * h); ctx.lineTo(pts[b].x * w, pts[b].y * h); ctx.stroke();
     }
     for (const p of pts) { ctx.beginPath(); ctx.arc(p.x * w, p.y * h, r, 0, 2 * Math.PI); ctx.fill(); }
   };
-  if (pose) line(pose.slice(0, 25), POSE_CONNECTIONS, "rgba(96,165,250,0.8)", 2.5);
-  if (lh) line(lh, HAND_CONNECTIONS, "#34d399", 3);
-  if (rh) line(rh, HAND_CONNECTIONS, "#fbbf24", 3);
+  // Same colors as the reference figure: the signer's right hand is cobalt.
+  // MediaPipe's "left"/"right" hand labels are from the signer's point of view.
+  if (pose) line(pose.slice(0, 25), POSE_CONNECTIONS, "rgba(255,255,255,0.55)", 2.5);
+  if (rh) line(rh, HAND_CONNECTIONS, "#7D95FF", 3);
+  if (lh) line(lh, HAND_CONNECTIONS, "#F2B83A", 3);
 }
 
 function renderTopk(ranked) {
-  els.topk.innerHTML = ranked.map(([i, p]) => `
-    <div class="bar-row">
-      <span class="name">${labels[i]}</span>
-      <span class="bar-track"><span class="bar-fill" style="width:${(p * 100).toFixed(0)}%"></span></span>
-      <span class="pct">${(p * 100).toFixed(0)}%</span>
-    </div>`).join("");
+  els.topk.replaceChildren(...ranked.map(([i, p]) => {
+    const row = document.createElement("div");
+    row.className = "bar-row";
+    row.innerHTML = `<span></span><span class="track"><span class="fill"></span></span><span class="pct"></span>`;
+    row.children[0].textContent = labels[i];
+    row.querySelector(".fill").style.width = (p * 100).toFixed(0) + "%";
+    row.children[2].textContent = (p * 100).toFixed(0) + "%";
+    return row;
+  }));
 }
 
-function renderPhrase() {
-  if (glosses.length === 0) return;
-  els.phrase.textContent = glosses.join(" ");
-  els.phrase.classList.remove("empty");
+function renderSentence() {
+  const empty = glosses.length === 0;
+  els.sentence.textContent = empty ? "Words you sign collect here." : glosses.join(" ");
+  els.sentence.classList.toggle("empty", empty);
+  els.clear.hidden = empty;
 }
 
 els.start.addEventListener("click", start);
+els.stop.addEventListener("click", stop);
 els.clear.addEventListener("click", () => {
   glosses.length = 0;
-  els.phrase.textContent = "Signs you commit will collect here.";
-  els.phrase.classList.add("empty");
-  els.word.textContent = "—"; els.word.classList.add("empty");
+  renderSentence();
+  els.word.textContent = "nothing yet"; els.word.classList.add("empty");
+});
+els.replay.addEventListener("click", () => ref.replay());
+els.slow.addEventListener("click", () => {
+  const on = els.slow.getAttribute("aria-pressed") !== "true";
+  els.slow.setAttribute("aria-pressed", String(on));
+  els.slow.textContent = on ? "Normal speed" : "Slow";
+  ref.setSpeed(on ? 0.5 : 1);
 });
 
 init();

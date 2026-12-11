@@ -1,9 +1,4 @@
-"""The sign classifier: an LSTM over landmark sequences.
-
-Kept deliberately small and swappable -- the rest of the pipeline only depends
-on the (batch, SEQ_LEN, FEATURE_DIM) -> (batch, num_classes) contract, so an MLP
-or transformer could drop in here unchanged.
-"""
+"""Sign classifier checkpoint I/O and the original LSTM architecture."""
 from __future__ import annotations
 
 import json
@@ -13,6 +8,8 @@ import torch
 import torch.nn as nn
 
 from . import config as C
+from .hand_kernel import HandKernel
+from .hand_model import HandConv, HandEnsemble
 
 
 class SignLSTM(nn.Module):
@@ -52,24 +49,39 @@ class SignLSTM(nn.Module):
         return self.head(pooled)
 
 
-def save_model(model: SignLSTM, labels: list[str], weights_path: Path = C.MODEL_WEIGHTS,
+def save_model(model: SignLSTM | HandEnsemble, labels: list[str], weights_path: Path = C.MODEL_WEIGHTS,
                labels_path: Path = C.LABELS_JSON) -> None:
     weights_path = Path(weights_path)
     weights_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"state_dict": model.state_dict(), "num_classes": len(labels),
-                "input_dim": model.lstm.input_size, "hidden": model.lstm.hidden_size,
-                "layers": model.lstm.num_layers}, weights_path)
+    if isinstance(model, HandEnsemble):
+        checkpoint = {"architecture": "hand_ensemble", "num_classes": len(labels),
+                      "members": [m.state_dict() for m in model.members],
+                      "kernel": model.kernel.state_dict() if model.kernel is not None else None}
+    else:
+        checkpoint = {"state_dict": model.state_dict(), "num_classes": len(labels),
+                      "input_dim": model.lstm.input_size, "hidden": model.lstm.hidden_size,
+                      "layers": model.lstm.num_layers}
+    torch.save(checkpoint, weights_path)
     Path(labels_path).write_text(json.dumps(labels, indent=2))
 
 
 def load_model(weights_path: Path = C.MODEL_WEIGHTS, labels_path: Path = C.LABELS_JSON,
-               device: str = "cpu") -> tuple[SignLSTM, list[str]]:
+               device: str = "cpu") -> tuple[nn.Module, list[str]]:
     labels = json.loads(Path(labels_path).read_text())
     ckpt = torch.load(weights_path, map_location=device)
-    model = SignLSTM(num_classes=ckpt["num_classes"],
-                     input_dim=ckpt.get("input_dim", C.FEATURE_DIM),
-                     hidden=ckpt.get("hidden", C.LSTM_HIDDEN),
-                     layers=ckpt.get("layers", C.LSTM_LAYERS))
-    model.load_state_dict(ckpt["state_dict"])
+    if ckpt.get("architecture") == "hand_ensemble":
+        members = []
+        for state in ckpt["members"]:
+            member = HandConv(ckpt["num_classes"])
+            member.load_state_dict(state)
+            members.append(member)
+        kernel = HandKernel.from_state(ckpt["kernel"]) if ckpt["kernel"] is not None else None
+        model = HandEnsemble(members, kernel)
+    else:
+        model = SignLSTM(num_classes=ckpt["num_classes"],
+                         input_dim=ckpt.get("input_dim", C.FEATURE_DIM),
+                         hidden=ckpt.get("hidden", C.LSTM_HIDDEN),
+                         layers=ckpt.get("layers", C.LSTM_LAYERS))
+        model.load_state_dict(ckpt["state_dict"])
     model.to(device).eval()
     return model, labels

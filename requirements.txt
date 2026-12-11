@@ -14,7 +14,7 @@ tqdm>=4.66
 anthropic>=0.69
 
 # Data acquisition (scripts/download_wlasl.py)
-yt-dlp>=2025.1
+yt-dlp[default]>=2026.6.9
 
 # Local web UI (asl/web.py)
 fastapi>=0.115

@@ -8,6 +8,7 @@ See the README for how to obtain the WLASL videos (Kaggle "wlasl-processed").
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -16,6 +17,8 @@ import numpy as np
 
 from . import config as C
 from .landmarks import HolisticExtractor
+
+_SPLIT_PRIORITY = {"test": 0, "val": 1, "train": 2}
 
 
 def resample_sequence(seq: np.ndarray, length: int = C.SEQ_LEN) -> np.ndarray:
@@ -56,8 +59,28 @@ def _select_instances() -> dict[str, list[dict]]:
         for inst in entry["instances"]:
             if _video_path(inst["video_id"]) is not None:
                 available[gloss].append(inst)
-    return {g: insts for g, insts in available.items()
-            if len(insts) >= C.MIN_SAMPLES_PER_GLOSS}
+    # Some WLASL IDs point to the same frames, occasionally across splits.
+    # Retain the official test instance in preference to its training copy.
+    selected = {}
+    for gloss, instances in available.items():
+        seen = {}
+        for inst in sorted(instances, key=lambda i: _SPLIT_PRIORITY.get(i.get("split"), 2)):
+            key = (inst.get("url") or inst["video_id"],
+                   inst.get("frame_start", 1), inst.get("frame_end", -1))
+            seen.setdefault(key, inst["video_id"])
+        keep = set(seen.values())
+        if len(keep) >= C.MIN_SAMPLES_PER_GLOSS:
+            selected[gloss] = [i for i in instances if i["video_id"] in keep]
+    return selected
+
+
+def unique_sequence_rows(X, y, splits):
+    """Some different dictionary URLs decode to identical landmark sequences."""
+    keep = {}
+    for i in sorted(range(len(X)), key=lambda i: _SPLIT_PRIORITY.get(splits[i], 2)):
+        key = (y[i], hashlib.sha256(X[i].tobytes()).digest())
+        keep.setdefault(key, i)
+    return sorted(keep.values())
 
 
 def _clip_to_sequence(video_path: Path, frame_start: int, frame_end: int) -> np.ndarray:
@@ -108,7 +131,7 @@ def build():
     label_to_idx = {g: i for i, g in enumerate(labels)}
     print(f"Building dataset for {len(labels)} glosses: {labels}")
 
-    X, y, splits = [], [], []
+    X, y, splits, video_ids = [], [], [], []
     for gloss in labels:
         for inst in tqdm(selected[gloss], desc=gloss, leave=False):
             vpath = _video_path(inst["video_id"])
@@ -122,15 +145,19 @@ def build():
             X.append(seq)
             y.append(label_to_idx[gloss])
             splits.append(inst.get("split", "train"))
+            video_ids.append(inst["video_id"])
 
     X = np.stack(X).astype(np.float32)
     y = np.array(y, dtype=np.int64)
     splits = np.array(splits, dtype=object)
+    rows = unique_sequence_rows(X, y, splits)
+    X, y, splits = X[rows], y[rows], splits[rows]
 
     C.PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     np.save(C.PROCESSED_DIR / "X.npy", X)
     np.save(C.PROCESSED_DIR / "y.npy", y)
     np.save(C.PROCESSED_DIR / "splits.npy", splits)
+    np.save(C.PROCESSED_DIR / "video_ids.npy", np.asarray(video_ids)[rows])
     (C.PROCESSED_DIR / "labels.json").write_text(json.dumps(labels, indent=2))
     print(f"\nSaved {len(X)} clips -> {C.PROCESSED_DIR}")
     print(f"Splits: {dict(zip(*np.unique(splits, return_counts=True)))}")
