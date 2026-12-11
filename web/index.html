@@ -86,8 +86,8 @@
     .camera { background: var(--stage); border-radius: var(--radius-lg); overflow: hidden; color: #E8ECF4; }
     .stage { position: relative; aspect-ratio: 4 / 3; max-height: 60svh; width: 100%; background: var(--stage); }
     .stage::after { content: ""; position: absolute; inset: 0; pointer-events: none; box-shadow: inset 0 0 0 0 transparent; transition: box-shadow 0.2s; }
-    .stage.reading::after { box-shadow: inset 0 0 0 3px #7D95FF; }
     .stage.matched::after { box-shadow: inset 0 0 0 4px #3BC48A; }
+    .stage.reading::after { box-shadow: inset 0 0 0 3px #7D95FF; } /* reading wins over matched */
     #video, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
     .stage-msg {
       position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -96,6 +96,13 @@
     .stage-msg { background: var(--stage); }
     .stage-msg.over-video { background: rgba(14, 20, 36, 0.6); }
     .stage-msg strong { color: #fff; font-weight: 650; font-size: 20px; }
+    #msgDetail { max-width: 30em; }
+    .picker { margin: auto auto 0; width: 100%; max-width: 560px; border: 0; border-radius: 18px 18px 0 0; padding: 20px; background: var(--sheet); color: var(--ink); }
+    @media (min-width: 600px) { .picker { margin: auto; border-radius: 18px; } }
+    .picker::backdrop { background: rgba(14, 20, 36, 0.5); }
+    .picker h2 { font-size: 19px; font-weight: 720; margin-bottom: 12px; }
+    .picker-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    .btn-quiet-light { background: #fff; color: var(--ink); border-color: var(--rule); }
     .loadbar { width: 180px; height: 4px; background: rgba(255,255,255,0.12); border-radius: 4px; overflow: hidden; }
     .loadbar span { display: block; height: 100%; width: 30%; background: #8EA2FF; border-radius: 4px; animation: slide 1.1s ease-in-out infinite; }
     @keyframes slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(330%); } }
@@ -107,14 +114,28 @@
       overflow: hidden; text-overflow: ellipsis;
     }
     .readout { display: flex; gap: 6px; align-items: center; pointer-events: auto; flex-wrap: wrap; }
-    .tag { background: rgba(14, 20, 36, 0.8); border-radius: 99px; padding: 5px 12px; font-size: 13px; color: #C9D0DE; width: fit-content; border: 0; font-weight: 500; }
-    .tag.target { color: #fff; font-size: 14px; font-weight: 650; cursor: default; }
+    .tag { background: rgba(14, 20, 36, 0.8); border-radius: 99px; padding: 5px 12px; font-size: 13px; color: #C9D0DE; width: fit-content; border: 0; font-weight: 500; white-space: nowrap; }
+    .tag.target { color: #fff; font-size: 14px; font-weight: 650; cursor: pointer; }
+    .tag.target:hover { background: rgba(14, 20, 36, 0.95); }
     .tag.target.done { background: #3BC48A; color: #04301C; cursor: pointer; }
     .pip {
-      position: absolute; right: 12px; top: 52px; width: 34%; max-width: 200px; height: auto; aspect-ratio: 300 / 280;
+      position: absolute; right: 12px; top: 52px; width: 34%; max-width: 200px; height: auto; aspect-ratio: 300 / 319;
       background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.3);
     }
     @media (min-width: 940px) { .pip { display: none; } }
+    /* Phones: figure and camera side by side, so the figure never covers a hand. */
+    @media (max-width: 599px) {
+      .stage.running { aspect-ratio: 4 / 5 !important; max-height: 72svh; }
+      .stage.running #video, .stage.running #overlay { left: 40%; width: 60%; }
+      .stage.running .pip {
+        left: 0; top: 0; right: auto; width: 40%; max-width: none; height: 100%; aspect-ratio: auto;
+        border-radius: 0; box-shadow: none; object-fit: contain;
+      }
+      .stage.running .stage-top { left: calc(40% + 8px); flex-wrap: wrap; }
+      .stage.running .hint { margin: 0; max-width: 100%; white-space: normal; text-align: left; }
+      .live-guesses { display: none; }
+      .result:has(.sentence-row[hidden]) { display: none; }
+    }
     .verdict {
       position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
       display: flex; align-items: baseline; gap: 12px; padding: 10px 22px; border-radius: 16px;
@@ -175,20 +196,22 @@
     .chip:hover { border-color: var(--ink); }
     @media (pointer: coarse) { .chip { min-height: 44px; padding: 8px 14px; } }
     .chip[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
-    .chip.done::after { content: " ✓"; color: var(--moss); font-weight: 800; }
-    .chip.done[aria-pressed="true"]::after { color: #7FE0B0; }
+    /* The check's width is always reserved so marking a sign done never reflows the chips. */
+    .chip::after { content: " ✓"; color: var(--moss); font-weight: 800; visibility: hidden; }
+    .chip.done::after { visibility: visible; }
+    .chip.done[aria-checked="true"]::after { color: #7FE0B0; }
 
     .study { margin-top: 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
     .figure { position: relative; background: #fff; border: 1px solid var(--rule); border-radius: 14px; overflow: hidden; }
-    .figure canvas { display: block; width: 100%; height: auto; aspect-ratio: 600 / 560; }
+    .figure canvas { display: block; width: 100%; height: auto; aspect-ratio: 600 / 638; }
     .figure-cap {
       position: absolute; left: 14px; top: 10px; font-size: 30px; font-weight: 800; letter-spacing: -0.02em;
       font-variation-settings: "wdth" 118;
     }
-    .figure-ctrl { position: absolute; right: 10px; top: 10px; display: flex; gap: 6px; }
+    .figure-ctrl { margin-left: auto; display: flex; gap: 6px; }
     .btn-ghost { background: #fff; color: var(--ink); border-color: var(--rule); font-size: 13px; padding: 6px 11px; }
     .btn-ghost:hover { border-color: var(--ink); }
-    .legend { font-size: 12px; color: var(--muted); display: flex; gap: 14px; padding: 8px 14px 10px; border-top: 1px solid var(--rule); }
+    .legend { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 14px; padding: 8px 10px 8px 14px; border-top: 1px solid var(--rule); }
     .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 5px; vertical-align: 0; }
 
     .feedback {
@@ -250,31 +273,26 @@
             </div>
             <div class="hint" id="hint" hidden></div>
           </div>
-          <canvas id="pipCanvas" class="pip" width="300" height="280" aria-hidden="true" hidden></canvas>
+          <canvas id="pipCanvas" class="pip" width="300" height="319" aria-hidden="true" hidden></canvas>
           <div class="verdict" id="verdict" hidden>
             <span class="verdict-word" id="verdictWord"></span>
             <span class="verdict-note" id="verdictNote"></span>
           </div>
           <div class="stage-msg" id="msg" role="status" aria-atomic="true">
             <strong id="msgTitle">Try it with your camera</strong>
-            <span id="msgDetail">Video stays on your device.</span>
+            <span id="msgDetail">Start with your hands down, sign once, then lower them. Video stays on your device.</span>
             <button id="startBtn" class="btn-primary btn-big" disabled>Start camera</button>
             <div class="loadbar" id="loadbar" hidden><span></span></div>
             <span class="inapp" id="inapp" hidden>If the camera won't start, tap ••• and choose Open in browser.</span>
           </div>
         </div>
-        <div class="bar">
-          <button id="stopBtn" class="btn-quiet" hidden>Stop camera</button>
-          <span class="bar-note" id="barNote">Hands down to start. Sign once, then lower your hands.</span>
+        <div class="bar" id="bar" hidden>
+          <button id="stopBtn" class="btn-quiet">Stop camera</button>
           <span class="fps" id="fps" aria-hidden="true" hidden></span>
         </div>
         <div class="result">
-          <div>
-            <h2>It read</h2>
-            <div class="word empty" id="word" aria-live="polite">nothing yet</div>
-          </div>
-          <div>
-            <h2>Top guesses</h2>
+          <div class="live-guesses">
+            <h2>Live guesses</h2>
             <div class="topk" id="topk"></div>
           </div>
           <div class="sentence-row" id="sentenceRow" hidden>
@@ -291,15 +309,15 @@
 
         <div class="study">
           <div class="figure">
-            <canvas id="refCanvas" width="600" height="560" role="img" aria-label="Animated figure showing the sign"></canvas>
+            <canvas id="refCanvas" width="600" height="638" role="img" aria-label="Animated figure showing the sign"></canvas>
             <div class="figure-cap" id="refWord"></div>
-            <div class="figure-ctrl">
-              <button class="btn-ghost" id="slowBtn" aria-pressed="false">Slow</button>
-              <button class="btn-ghost" id="replayBtn">Replay</button>
-            </div>
-            <div class="legend" aria-hidden="true">
-              <span><i style="background:var(--cobalt)"></i>Right hand</span>
-              <span><i style="background:var(--marigold)"></i>Left hand</span>
+            <div class="legend">
+              <span aria-hidden="true"><i style="background:var(--cobalt)"></i>Right hand</span>
+              <span aria-hidden="true"><i style="background:var(--marigold)"></i>Left hand</span>
+              <span class="figure-ctrl">
+                <button class="btn-ghost" id="slowBtn" aria-pressed="false">Slow</button>
+                <button class="btn-ghost" id="replayBtn">Replay</button>
+              </span>
             </div>
           </div>
           <div class="feedback" id="feedback" aria-live="polite">Start the camera, then copy the figure.</div>
@@ -315,6 +333,12 @@
         </div>
       </section>
     </main>
+
+    <dialog class="picker" id="picker" aria-labelledby="pickerTitle">
+      <h2 id="pickerTitle">Pick a sign</h2>
+      <div class="picker-chips" id="pickerChips"></div>
+      <button class="btn-quiet-light" id="pickerClose">Close</button>
+    </dialog>
 
     <footer id="how">
       <div>

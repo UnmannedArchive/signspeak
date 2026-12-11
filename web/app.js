@@ -41,7 +41,8 @@ const els = {
   readout: $("readout"), targetTag: $("targetTag"), pipCanvas: $("pipCanvas"), inapp: $("inapp"),
   verdict: $("verdict"), verdictWord: $("verdictWord"), verdictNote: $("verdictNote"), sentenceRow: $("sentenceRow"),
   start: $("startBtn"), stop: $("stopBtn"), clear: $("clearBtn"), fps: $("fps"),
-  word: $("word"), topk: $("topk"), sentence: $("sentence"),
+  topk: $("topk"), sentence: $("sentence"), bar: $("bar"),
+  picker: $("picker"), pickerChips: $("pickerChips"), pickerClose: $("pickerClose"),
   chips: $("chips"), refCanvas: $("refCanvas"), refWord: $("refWord"),
   replay: $("replayBtn"), slow: $("slowBtn"), feedback: $("feedback"), score: $("score"),
 };
@@ -196,7 +197,8 @@ function setTarget(word) {
   els.refWord.textContent = word;
   els.stage.classList.remove("matched");
   els.targetTag.classList.remove("done");
-  els.targetTag.textContent = `Sign: ${word}`;
+  els.targetTag.textContent = `Sign: ${word} ▾`;
+  els.targetTag.setAttribute("aria-label", `Practicing ${word}. Pick another sign`);
   els.targetTag.tabIndex = -1;
   ref.play(word);
   setFeedback("idle");
@@ -267,6 +269,7 @@ function judge(ranked) {
     els.stage.classList.add("matched");
     els.targetTag.classList.add("done");
     els.targetTag.textContent = "✓ Next sign";
+  els.targetTag.setAttribute("aria-label", "Next sign");
     els.targetTag.tabIndex = 0;
     return "match";
   } else if (words.indexOf(target) > 0) {
@@ -283,9 +286,11 @@ function judge(ranked) {
 const ref = (() => {
   // Drawn on the panel canvas, and on a small picture-in-picture copy that
   // sits on the camera stage on phones. Both canvases share one aspect ratio.
-  const views = [els.refCanvas, els.pipCanvas].map((c) => ({ c, g: c.getContext("2d") }));
-  let c, g; // the view being drawn
-  const X0 = -1.6, X1 = 1.6, Y0 = -1.85, Y1 = 1.137; // crops at the waist; matches the canvas aspect
+  const views = [
+    { c: els.refCanvas, box: [-1.6, 1.6, -2.4, 1.0] }, // headroom for raised hands; 600x638
+    { c: els.pipCanvas, box: [-1.3, 1.3, -2.1, 0.66] }, // tighter, same aspect; 300x319
+  ].map((v) => ({ ...v, g: v.c.getContext("2d") }));
+  let c, g, X0, X1, Y0, Y1; // the view being drawn and its crop
   const TRAIL = 7, HOLD_S = 0.9;
   const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
   let data = null, frames = null, t0 = 0, raf = 0, speed = 1;
@@ -345,7 +350,7 @@ const ref = (() => {
     g.strokeStyle = "rgba(17,26,46,0.45)"; g.fillStyle = "rgba(17,26,46,0.06)"; g.lineWidth = 4 * k;
     g.beginPath(); g.moveTo(...ls); g.lineTo(...rs); g.lineTo(...rh); g.lineTo(...lh); g.closePath(); g.fill(); g.stroke();
     const neck = [(ls[0] + rs[0]) / 2, (ls[1] + rs[1]) / 2];
-    g.beginPath(); g.moveTo(...neck); g.lineTo(nose[0], nose[1] + unit * 0.27); g.stroke();
+    g.beginPath(); g.moveTo(...neck); g.lineTo(nose[0], nose[1] + unit * 0.34); g.stroke();
     // arms, tinted with their hand's color so it's clear which arm moves
     g.lineWidth = 7 * k;
     g.strokeStyle = "rgba(232,163,23,0.45)";
@@ -354,13 +359,13 @@ const ref = (() => {
     g.beginPath(); g.moveTo(...rs); g.lineTo(...re); g.lineTo(...rw); g.stroke();
     // head
     g.strokeStyle = "rgba(17,26,46,0.55)"; g.fillStyle = "rgba(17,26,46,0.06)"; g.lineWidth = 4 * k;
-    g.beginPath(); g.arc(nose[0], nose[1], unit * 0.27, 0, Math.PI * 2); g.fill(); g.stroke();
+    g.beginPath(); g.arc(nose[0], nose[1], unit * 0.34, 0, Math.PI * 2); g.fill(); g.stroke();
   }
 
   function render(f) {
     for (const v of views) {
       if (v.c.hidden || v.c.offsetParent === null) continue; // not on screen
-      c = v.c; g = v.g;
+      c = v.c; g = v.g; [X0, X1, Y0, Y1] = v.box;
       renderView(f);
     }
   }
@@ -509,13 +514,17 @@ async function start() {
     els.video.srcObject = null;
     const denied = e.name === "NotAllowedError" || e.name === "SecurityError";
     const inApp = IN_APP;
-    showMsg(
-      denied ? "Camera access is blocked" : e.name === "NotFoundError" ? "No camera found" : "The camera didn't start",
-      inApp ? "This in-app browser blocks the camera. Open the page in Safari or Chrome."
-        : denied ? "Allow the camera for this site in your browser's address bar, then press Start camera again."
-        : "Close other apps that use the camera, then press Start camera again."
-    );
-    if (inApp) { els.start.dataset.mode = "copy"; els.start.textContent = "Copy link"; }
+    if (inApp) {
+      showMsg("This app's browser blocked the camera", "Tap ••• then Open in browser. Or copy the link and paste it into Safari or Chrome.");
+      els.inapp.hidden = true;
+      els.start.dataset.mode = "copy"; els.start.textContent = "Copy link";
+    } else {
+      showMsg(
+        denied ? "Camera access is blocked" : e.name === "NotFoundError" ? "No camera found" : "The camera didn't start",
+        denied ? "Allow the camera for this site in your browser's address bar, then press Start camera again."
+          : "Close other apps that use the camera, then press Start camera again."
+      );
+    }
     els.start.disabled = false;
     return;
   }
@@ -525,7 +534,8 @@ async function start() {
   els.readout.hidden = false;
   els.targetTag.hidden = !target;
   els.pipCanvas.hidden = false;
-  els.stop.hidden = false; els.stop.focus();
+  els.bar.hidden = false; els.stop.focus();
+  els.stage.classList.add("running");
   els.fps.hidden = !DEBUG;
   running = true;
   if (!landmarker || !session) {
@@ -557,7 +567,8 @@ function stop() {
   els.readout.hidden = true; els.hint.hidden = true; els.pipCanvas.hidden = true; els.verdict.hidden = true;
   els.stage.classList.remove("reading");
   const hadFocus = document.activeElement === els.stop;
-  els.stop.hidden = true; els.start.disabled = false;
+  els.bar.hidden = true; els.start.disabled = false;
+  els.stage.classList.remove("running");
   if (hadFocus) els.start.focus();
   els.fps.textContent = "";
   renderTopk([]);
@@ -649,7 +660,7 @@ function processFrame() {
 
   const hint = !poseOK ? "Move back so your shoulders show"
     : signing ? "Reading… drop your hands when done"
-    : !(lhOK || rhOK) ? "Hands up to sign" : "";
+    : !(lhOK || rhOK) ? (target && celebrateUntil !== Infinity ? `Raise your hands and sign “${target}”` : "Hands up to sign") : "";
   els.hint.textContent = hint;
   els.hint.hidden = !hint;
   els.stage.classList.toggle("reading", signing);
@@ -691,10 +702,6 @@ async function infer(commit, queued = null) {
       const [topIdx, topConf] = ranked[0];
       if (topConf >= CONF_THRESHOLD) {
         glosses.push(labels[topIdx]);
-        els.word.textContent = labels[topIdx];
-        els.word.classList.remove("empty", "flash");
-        void els.word.offsetWidth; // restart the flash animation
-        els.word.classList.add("flash");
         renderSentence();
       }
       const verdict = job.target === target ? judge(ranked) : null;
@@ -720,7 +727,10 @@ function showVerdict(word, kind) {
     : kind === "miss" ? `Not “${target}” yet`
     : word ? "" : "Not sure. Try a little slower";
   els.verdict.hidden = false;
-  verdictTimer = setTimeout(() => { els.verdict.hidden = true; }, kind === "match" ? 2600 : 1800);
+  verdictTimer = setTimeout(() => {
+    els.verdict.hidden = true;
+    els.stage.classList.remove("matched"); // later free reads aren't successes
+  }, kind === "match" ? 2600 : 1800);
 }
 
 function draw(pose, lh, rh) {
@@ -765,10 +775,27 @@ els.stop.addEventListener("click", stop);
 els.clear.addEventListener("click", () => {
   glosses.length = 0;
   renderSentence();
-  els.word.textContent = "nothing yet"; els.word.classList.add("empty");
+
 });
 els.replay.addEventListener("click", () => ref.replay());
-els.targetTag.addEventListener("click", () => { if (els.targetTag.classList.contains("done")) goNext(); });
+els.targetTag.addEventListener("click", () => {
+  if (els.targetTag.classList.contains("done")) goNext();
+  else openPicker();
+});
+// Phones: pick a sign without scrolling away from the camera.
+function openPicker() {
+  els.pickerChips.replaceChildren(...labels.map((w) => {
+    const b = document.createElement("button");
+    b.className = "chip" + (matched.has(w) ? " done" : "");
+    b.textContent = w;
+    b.setAttribute("aria-checked", String(w === target));
+    b.addEventListener("click", () => { setTarget(w); els.picker.close(); });
+    return b;
+  }));
+  els.picker.showModal();
+  els.pickerChips.querySelector('[aria-checked="true"]')?.focus();
+}
+els.pickerClose.addEventListener("click", () => els.picker.close());
 els.slow.addEventListener("click", () => {
   const on = els.slow.getAttribute("aria-pressed") !== "true";
   els.slow.setAttribute("aria-pressed", String(on));
