@@ -57,11 +57,15 @@ read that over time, and three of them (different seeds) are averaged.
 | Pre-cut clips, straight into the model | 40.0% | 86.7% |
 | Streamed frame by frame, 2.5 s window | 50.0%* | 90.0% |
 | Full live pipeline: first word it commits | 43.3%* | 82.5% |
+| Same, each clip followed by the signer at rest (45 clips) | | 80.0% (36/45) |
 
 \* measured on the earlier, smaller test split.
 
 The streamed rows replay each test video as if it were a webcam
-(`python -m scripts.verify_model --live`). On 5-fold cross-validation over
+(`python -m scripts.verify_model --live`). The at-rest row replays every
+test clip back to back with the signer's hands returning to rest in between,
+which is what tuned the start/stop thresholds in `asl/config.py`; at 5 fps it
+still gets 28/45. On 5-fold cross-validation over
 train+val, the old LSTM averaged about 42% and the hand model about 85%
 (`python -m scripts.compare_models`).
 

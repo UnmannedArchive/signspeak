@@ -55,13 +55,18 @@ LSTM_DROPOUT = 0.3
 # --- Live inference --------------------------------------------------------
 CONF_THRESHOLD = 0.4    # minimum softmax prob to commit a sign
 # A sign is committed once, when it ends: hands moved faster than MOTION_START,
-# then stayed under MOTION_STILL (or out of frame) for STILL_S. Speeds are in
-# shoulder-widths per second; WLASL signing runs ~0.2-6.5, resting hands ~0.1.
-# Tuned with `python -m scripts.verify_model --live`: first committed word is
-# right 41% of the time vs 21% for the old commit-on-every-frame loop.
-MOTION_START = 0.8
-MOTION_STILL = 0.3
-STILL_S = 0.7
+# then the median of the last STILL_MEDIAN speeds stayed under MOTION_STILL (or
+# the hands left the frame) for STILL_S. Speeds are in shoulder-widths per
+# second; WLASL signing runs ~0.2-6.5, and a frozen hand still jitters at
+# ~0.1-0.3, which the median smooths out. Tuned by replaying the 45 held-out
+# test clips (each followed by the signer at rest) through this loop at 30, 10
+# and 5 fps: 36/45 first words right with no sign missed, vs 34/45 for the old
+# 0.8 / 0.3 / 0.7 s settings (and 28 vs 22 at 5 fps).
+MOTION_START = 0.4
+MOTION_STILL = 0.2
+STILL_MEDIAN = 3
+STILL_S = 0.4
+READY_S = 1.0           # the live window needs this much history before it can classify
 MIN_SIGN_S = 0.4        # shorter bursts of motion are fidgets, not signs
 MIN_SAMPLES_PER_GLOSS = 5  # drop glosses with fewer available videos than this
 

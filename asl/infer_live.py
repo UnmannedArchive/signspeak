@@ -33,9 +33,14 @@ class SignSegmenter:
     def __init__(self):
         self.signing_since: float | None = None
         self._still_since: float | None = None
+        self._recent: deque[float] = deque(maxlen=C.STILL_MEDIAN)
 
     def update(self, speed: float | None, now: float) -> bool:
         """Feed this frame's hand speed (None = no hand). True = a sign just ended."""
+        if speed is None:
+            self._recent.clear()
+        else:
+            self._recent.append(speed)
         if speed is not None and speed > C.MOTION_START:
             if self.signing_since is None:
                 self.signing_since = now
@@ -43,7 +48,9 @@ class SignSegmenter:
             return False
         if self.signing_since is None:
             return False
-        settled = speed is None or speed < C.MOTION_STILL
+        # Median of the last few speeds: tracker jitter on a still hand can
+        # spike a single frame over MOTION_STILL.
+        settled = speed is None or float(np.median(self._recent)) < C.MOTION_STILL
         if not settled:
             self._still_since = None
             return False
@@ -119,7 +126,8 @@ class SignWindow:
         return min(1.0, (self._t[-1] - self._t[0]) / self.seconds)
 
     def ready(self) -> bool:
-        return len(self._t) >= self.length // 4
+        # Time-based, not a frame count, so slow cameras (3-5 fps) still qualify.
+        return len(self._t) >= 4 and self._t[-1] - self._t[0] >= C.READY_S
 
     def sample(self) -> np.ndarray:
         """(length, FEATURE_DIM) frames evenly spaced in time across the window."""
